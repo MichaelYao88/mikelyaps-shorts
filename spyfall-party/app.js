@@ -1,4 +1,4 @@
-/* Spyfall: Vietnam / USA / Japan + Region Pools Edition — party game client.
+/* Spyfall: Vietnam / USA / Japan / West Europe / USSR Edition — party game client.
    Talks to Supabase RPCs over plain HTTPS and polls for sync (~1.5s). */
 (function () {
   "use strict";
@@ -8,9 +8,8 @@
   var POLL_MS = 1500;
   var STORE = "spyfallParty.session.v1";
   var CROSS = "spyfallParty.crossed.v1";
-  var ROOM_PACKS_KEY = "spyfallParty.packs.v1";
-  var SP = window.SpyfallPacks;
-  var CNAMES = SP.COUNTRY_NAMES;
+  var FLAGS = { vn: "🇻🇳", us: "🇺🇸", jp: "🇯🇵" };
+  var CNAMES = { vn: "Vietnam", us: "America", jp: "Japan" };
 
   var app = document.getElementById("app");
   var toastEl = document.getElementById("toast");
@@ -33,8 +32,6 @@
   var clockOffset = 0; // serverNow - localNow
   var recvAt = 0;
   var crossed = {};
-  var rawState = null;
-  var packsByRoom = loadRoomPacks();
 
   // ---------- utils ----------
   function esc(s) {
@@ -73,346 +70,64 @@
     var u = new URL(location.href);
     u.search = ""; u.hash = "";
     u.searchParams.set("room", code);
-    var rp = activeRegionPacks(code);
-    if (rp.length) u.searchParams.set("packs", rp.join(","));
     return u.toString();
   }
   function roomFromUrl() {
     try { var r = new URL(location.href).searchParams.get("room") || ""; return r.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4); } catch (e) { return ""; }
   }
-  function linkPacksFromUrl() {
-    try { return SP.parsePacksParam(new URL(location.href).searchParams.get("packs") || ""); } catch (e) { return []; }
-  }
-  function flag(c) { return SP.flag(c); }
-
-  // ---------- region pool state (client-carried, compatible with the classic server flow) ----------
-  function loadRoomPacks() {
-    try { var o = JSON.parse(localStorage.getItem(ROOM_PACKS_KEY) || "{}"); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; }
-  }
-  function saveRoomPacks() { try { localStorage.setItem(ROOM_PACKS_KEY, JSON.stringify(packsByRoom)); } catch (e) {} }
-  function rememberRoomPacks(code, packs) {
-    var p = SP.parsePacksParam((packs || []).join(","));
-    if (p.length) packsByRoom[code] = p; else delete packsByRoom[code];
-    saveRoomPacks();
-  }
-  function activeRegionPacks(code) {
-    return SP.parsePacksParam((packsByRoom[code] || []).join(","));
-  }
-  function syncUrl() {
-    if (view !== "room" || !state) return;
-    try { history.replaceState(null, "", joinUrl(state.code)); } catch (e) {}
-  }
-  function serverPacksForSettings() {
-    return state.mode === "region" ? SP.carrierPacksFor(state.settings.packs) : state.settings.packs.slice();
-  }
-
-  // ---------- live pool sync + confirmation gate (Supabase Realtime broadcast) ----------
-  // Region rounds only start after the leader announces the exact pool selection and
-  // every current participant acknowledges it over the live channel. Legacy/cached
-  // clients never acknowledge, so the gate stays closed; if the channel is down,
-  // region rounds stay blocked and classic packs remain fully playable.
-  var ACK_TTL_MS = 15000;
-  var ANNOUNCE_MS = 2000;
-  var rt = {
-    ws: null, code: "", joined: false, hb: null, retry: null,
-    ownRev: 0, lastKey: "", lastAt: 0, acks: {},
-    lastHostRev: 0, lastHostPacks: null,
-    abortKey: "", abortFor: "", abortNextAt: 0, abortFails: 0
+  var FLAG_SVG = {
+    vn: '<svg class="flg" viewBox="0 0 30 20" aria-label="Vietnam"><rect width="30" height="20" fill="#da251d"/><polygon fill="#ff0" points="15,3.2 16.6,8.1 21.8,8.1 17.6,11.1 19.2,16 15,13 10.8,16 12.4,11.1 8.2,8.1 13.4,8.1"/></svg>',
+    us: '<svg class="flg" viewBox="0 0 30 20" aria-label="USA"><rect width="30" height="20" fill="#fff"/>' +
+      [0,2,4,6,8,10,12].map(function (i) { return '<rect y="' + (i * 20 / 13) + '" width="30" height="' + (20 / 13) + '" fill="#b22234"/>'; }).join("") +
+      '<rect width="13" height="' + (20 * 7 / 13) + '" fill="#3c3b6e"/><g fill="#fff">' +
+      [1.5,4,6.5,9,11.5].map(function (x, i) { return '<circle cx="' + x + '" cy="' + (i % 2 ? 4.2 : 2.2) + '" r=".7"/><circle cx="' + x + '" cy="' + (i % 2 ? 8.2 : 6.2) + '" r=".7"/>'; }).join("") + '</g></svg>',
+    jp: '<svg class="flg" viewBox="0 0 30 20" aria-label="Japan"><rect width="30" height="20" fill="#fff" stroke="#ddd" stroke-width=".6"/><circle cx="15" cy="10" r="6" fill="#bc002d"/></svg>'
   };
-  function rtTopic(code) { return "realtime:spyfall-packs-" + code; }
-  function rtSend(obj) { try { if (rt.ws && rt.ws.readyState === 1) rt.ws.send(JSON.stringify(obj)); } catch (e) {} }
-  function rtDisconnect() {
-    if (rt.retry) { clearTimeout(rt.retry); rt.retry = null; }
-    if (rt.hb) { clearInterval(rt.hb); rt.hb = null; }
-    if (rt.ws) { try { rt.ws.onclose = null; rt.ws.close(); } catch (e) {} rt.ws = null; }
-    rt.code = ""; rt.joined = false; rt.lastKey = ""; rt.lastAt = 0;
-    rt.ownRev = 0; rt.acks = {}; rt.lastHostRev = 0; rt.lastHostPacks = null;
-    rt.abortKey = ""; rt.abortFor = ""; rt.abortNextAt = 0; rt.abortFails = 0;
-  }
-  function rtConnect(code) {
-    if (!("WebSocket" in window) || !code) return;
-    if (rt.code === code && rt.ws && (rt.ws.readyState === 0 || rt.ws.readyState === 1)) return;
-    rtDisconnect();
-    rt.code = code;
-    try {
-      var url = SUPABASE_URL.replace(/^http/, "ws") + "/realtime/v1/websocket?apikey=" + encodeURIComponent(SUPABASE_KEY) + "&vsn=1.0.0";
-      var ws = new WebSocket(url);
-      rt.ws = ws;
-      ws.onopen = function () {
-        if (rt.ws !== ws) return;
-        rtSend({ topic: rtTopic(code), event: "phx_join", payload: { config: { broadcast: { ack: false, self: false }, presence: { key: "" }, postgres_changes: [], private: false }, access_token: SUPABASE_KEY }, ref: "join" });
-      };
-      ws.onmessage = function (ev) {
-        if (rt.ws !== ws) return;
-        var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-        if (!m || m.topic !== rtTopic(code)) return;
-        if (m.event === "phx_reply" && m.ref === "join") {
-          if (m.payload && m.payload.status === "ok") {
-            rt.joined = true;
-            if (rt.hb) clearInterval(rt.hb);
-            rt.hb = setInterval(function () { rtSend({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" }); }, 25000);
-            rtOnJoined();
-            if (view === "room" && state) render(true);
-          }
-          return;
-        }
-        if (m.event === "broadcast" && m.payload) {
-          var p = m.payload.payload || {};
-          if (m.payload.event === "pool-state") onPoolState(code, p);
-          else if (m.payload.event === "pool-ack") onPoolAck(code, p);
-        }
-      };
-      ws.onclose = function () {
-        if (rt.ws !== ws) return;
-        rt.ws = null; rt.joined = false;
-        if (rt.hb) { clearInterval(rt.hb); rt.hb = null; }
-        if (rt.code === code && view === "room" && state) {
-          rt.acks = {};
-          if (rawState) state = buildView(rawState);
-          render(true);
-          maybeAbortRegionRound();
-          rt.retry = setTimeout(function () {
-            rt.retry = null;
-            if (rt.code === code && view === "room" && state && !rt.ws) { rt.code = ""; rtConnect(code); }
-          }, 3000);
-        }
-      };
-      ws.onerror = function () {};
-    } catch (e) { rt.ws = null; }
-  }
-  function leaderIdOf() {
-    var l = state && state.players ? state.players.filter(function (p) { return p.isLeader; })[0] : null;
-    return l ? l.id : "";
-  }
-  function isLeaderMe() {
-    return !!(state && state.you && state.you.isLeader && state.players && state.players.some(function (p) { return p.id === state.you.id && p.isLeader; }));
-  }
-  function rtOnJoined() {
-    if (!state) return;
-    if (isLeaderMe()) {
-      rt.acks = {};
-      rt.lastKey = "";
-      rt.lastAt = 0;
-      maybeBroadcastPacks();
-    } else {
-      tryAck();
-    }
-  }
-  function hostSel() { return state && state.mode === "region" ? state.settings.packs.slice() : []; }
-  function rtBroadcastPoolState(code, packs, rev) {
-    if (!rt.joined || rt.code !== code || !state) return;
-    rtSend({ topic: rtTopic(code), event: "broadcast", payload: { type: "broadcast", event: "pool-state", payload: { leaderId: state.you.id, protocol: SP.PROTOCOL_VERSION, packs: packs || [], rev: rev } }, ref: "pool-state" });
-  }
-  // Selection (or player list) changed on the leader: new rev invalidates all old acks.
-  function hostAnnounceNow(packs) {
-    if (!state || !rt.joined || !isLeaderMe()) return;
-    var sel = SP.canonicalRegion(packs || []);
-    var psig = (state.players || []).map(function (p) { return p.id; }).join(",");
-    rt.ownRev = Date.now();
-    rt.acks = {};
-    rt.lastKey = sel.join(",") + "|" + psig;
-    rt.lastAt = Date.now();
-    rtBroadcastPoolState(state.code, sel, rt.ownRev);
-  }
-  // Leader re-announces the selection while in the lobby / reveal / a region round.
-  function maybeBroadcastPacks() {
-    if (!state || !rt.joined || !isLeaderMe() || !rt.code) return;
-    var phase = state.phase;
-    if (!(phase === "lobby" || phase === "reveal" || phase === "playing")) return;
-    var sel = hostSel();
-    var psig = (state.players || []).map(function (p) { return p.id; }).join(",");
-    var key = sel.join(",") + "|" + psig;
-    var now = Date.now();
-    if (key !== rt.lastKey) {
-      rt.ownRev = now;
-      rt.acks = {};
-      rt.lastKey = key;
-      rt.lastAt = now;
-      rtBroadcastPoolState(state.code, sel, rt.ownRev);
-      if (phase !== "playing") render(true);
-      return;
-    }
-    if (now - rt.lastAt >= ANNOUNCE_MS) {
-      rt.lastAt = now;
-      rtBroadcastPoolState(state.code, sel, rt.ownRev);
-    }
-  }
-  function onPoolState(code, msg) {
-    if (!state || state.code !== code || rt.code !== code || !rawState) return;
-    if (!SP.isPoolStateFor(msg, leaderIdOf())) return;
-    if (isLeaderMe()) return; // leader's own state is authoritative
-    var packs = SP.canonicalRegion(msg.packs);
-    if (rawState.phase === "lobby") {
-      rt.lastHostRev = msg.rev;
-      rt.lastHostPacks = packs;
-      var cur = activeRegionPacks(code);
-      if (packs.join(",") !== cur.join(",")) {
-        rememberRoomPacks(code, packs);
-        state = buildView(rawState);
-        syncUrl();
-        render(true);
-      }
-      tryAck();
-    } else if (rawState.phase === "reveal" || rawState.phase === "playing") {
-      if (SP.sameRegionPacks(packs, activeRegionPacks(code))) {
-        // Heartbeat for the current selection during a round/reveal.
-        rt.lastHostRev = msg.rev;
-        rt.lastHostPacks = packs;
-        tryAck();
-        return;
-      }
-      // Catch-up for an out-of-sync client (e.g. it still had a stale region map when the
-      // leader switched to classic); never swap pools mid-round on an in-sync client.
-      if (rawState.phase === "reveal" || !state.regionReady) {
-        rt.lastHostRev = msg.rev;
-        rt.lastHostPacks = packs;
-        rememberRoomPacks(code, packs);
-        state = buildView(rawState);
-        syncUrl();
-        render(true);
-        tryAck();
-      }
-    }
-  }
-  function tryAck() {
-    if (!state || !rt.joined || rt.code !== state.code || isLeaderMe() || !rawState) return;
-    if (state.mode !== "region" || !state.regionReady) return;
-    if (!rt.lastHostRev || rt.lastHostPacks === null) return;
-    if (!SP.sameRegionPacks(rt.lastHostPacks, state.settings.packs)) return;
-    rtSend({ topic: rtTopic(state.code), event: "broadcast", payload: { type: "broadcast", event: "pool-ack", payload: {
-      leaderId: leaderIdOf(), playerId: state.you.id, protocol: SP.PROTOCOL_VERSION, packs: rt.lastHostPacks.slice(), rev: rt.lastHostRev
-    } }, ref: "pool-ack" });
-  }
-  function onPoolAck(code, msg) {
-    if (!state || state.code !== code || rt.code !== code || !rt.joined || !isLeaderMe() || !rawState) return;
-    if (!SP.isAckFor(msg, { leaderId: state.you.id, rev: rt.ownRev, protocol: SP.PROTOCOL_VERSION, packs: hostSel() })) return;
-    if (!state.players.some(function (p) { return p.id === msg.playerId; })) return;
-    rt.acks[msg.playerId] = Date.now();
-    if (rawState.phase !== "playing") render(true);
-  }
-  function regionGate() {
-    if (!state || state.mode !== "region") return { ok: true, confirmed: [], waiting: [] };
-    return SP.checkConfirmations(state.players || [], rt.acks, {
-      leaderId: leaderIdOf(),
-      now: Date.now(),
-      ttlMs: ACK_TTL_MS,
-      leaderReady: isLeaderMe() && rt.joined && !!state.regionReady
-    });
-  }
-  // Leader safety net: if the live channel drops, the carrier stops matching, or the
-  // roster/settings change unexpectedly during a region round, end the round instead
-  // of letting anyone see a classic secret. A failed reveal clears the latch and
-  // retries with capped exponential backoff.
-  function maybeAbortRegionRound() {
-    if (!state || !rawState || !isLeaderMe() || state.mode !== "region" || state.phase !== "playing" || rawState.phase !== "playing") return;
-    var key = state.code + ":" + (state.round ? state.round.no : 0);
-    if (rt.abortKey !== key) {
-      rt.abortKey = key;
-      rt.abortFor = "";
-      rt.abortNextAt = 0;
-      rt.abortFails = 0;
-    }
-    if (rt.abortFor === key || Date.now() < rt.abortNextAt) return;
-    var bad = !rt.joined || !state.regionReady || !regionGate().ok;
-    if (!bad || busy) return;
-    rt.abortFor = key;
-    act("spyfall_reveal", null, "Region sync changed — round ended safely.", function () {
-      // spyfall_reveal failed: release the latch so a later state refresh can retry.
-      if (rt.abortFor === key) rt.abortFor = "";
-      rt.abortFails += 1;
-      rt.abortNextAt = Date.now() + SP.abortBackoffMs(rt.abortFails);
-    });
-  }
-  function activePackIcons() {
-    var packs = (state && state.settings && state.settings.packs) || SP.CLASSIC_PACKS;
-    return packs.map(function (p) { return SP.packIcon(p); }).join("");
-  }
-  function stripRegionRound(rawRound) {
-    var r = Object.assign({}, rawRound);
-    ["locationId", "locationName", "country", "emoji", "guessLocationId", "guessLocationName"].forEach(function (f) { delete r[f]; });
-    return r;
-  }
-  // Region rounds are a 1:1 index mapping onto the canonical server carrier (validated
-  // and sorted by stable server id, never by RPC array order). The server's draw,
-  // guess verdict, outcome and scores stay authoritative; only location labels and
-  // local roles are translated here. Anything inconsistent fails closed.
-  function buildView(raw) {
-    var view = {};
-    for (var k in raw) if (Object.prototype.hasOwnProperty.call(raw, k)) view[k] = raw[k];
-    var region = activeRegionPacks(raw.code);
-    var custom = region.length ? SP.locationsForPacks(region) : [];
-    var serverLocs = raw.locations || [];
-    var rawPacks = (raw.settings && raw.settings.packs) || [];
-    var canonical = region.length ? SP.canonicalServerLocations(rawPacks, serverLocs, region) : null;
-    var regionReady = region.length > 0 && !!canonical;
-    view.mode = region.length ? "region" : "classic";
-    view.rawLocations = region.length ? (canonical || []) : serverLocs;
-    if (region.length) {
-      view.settings = { packs: region.slice(), spyCount: raw.settings.spyCount, timerMinutes: raw.settings.timerMinutes };
-      view.locations = regionReady ? custom.map(function (l) { return { id: l.id, name: l.name, emoji: l.emoji, country: l.country }; }) : [];
-    } else {
-      view.settings = { packs: rawPacks.slice(), spyCount: raw.settings.spyCount, timerMinutes: raw.settings.timerMinutes };
-      view.locations = serverLocs;
-    }
-    view.you = raw.you ? Object.assign({}, raw.you) : raw.you;
-    view.players = (raw.players || []).map(function (p) { return Object.assign({}, p); });
-
-    function failRegion() {
-      regionReady = false;
-      view.locations = [];
-      view.rawLocations = [];
-    }
-
-    if (region.length && raw.round) {
-      var srv = raw.round;
-      if (!regionReady) {
-        // Region mode is syncing/blocked: never surface the carrier's classic fields.
-        view.round = stripRegionRound(srv);
-      } else {
-        var spy = !!(raw.you && raw.you.isSpy);
-        // While playing, the spy must never have the secret computed or stored on state.
-        if (raw.phase === "reveal" || !spy) {
-          var srvIdx = SP.customIndexForServer(canonical, srv.locationId);
-          var loc = srvIdx >= 0 ? custom[srvIdx] : null;
-          var guessed = null;
-          if (raw.phase === "reveal" && srv.guessLocationId) {
-            var gIdx = SP.customIndexForServer(canonical, srv.guessLocationId);
-            guessed = gIdx >= 0 ? custom[gIdx] : null;
-          }
-          if (!loc || (raw.phase === "reveal" && srv.guessLocationId && !guessed)) {
-            // The server's round ids are not in our validated canonical carrier: fail closed.
-            failRegion();
-            view.round = stripRegionRound(srv);
-          } else {
-            view.round = Object.assign({}, srv);
-            view.round.country = loc.country;
-            view.round.locationId = loc.id;
-            view.round.locationName = loc.name;
-            view.round.emoji = loc.emoji;
-            if (raw.phase === "playing" && raw.you && !spy) {
-              view.you.role = SP.roleForRound(SP.roleSeed(raw.code, srv.no, srv.locationId), loc.country, raw.you.id);
-            }
-            if (raw.phase === "reveal") {
-              if (guessed) {
-                view.round.guessLocationId = guessed.id;
-                view.round.guessLocationName = guessed.name;
-                view.round.reason = (srv.guessByName || "The spy") + " (spy) guessed " + guessed.name + " — " +
-                  (srv.outcome === "spies" ? "correct! The spy wins!" : "wrong! Locals win.");
-              }
-              var rseed = SP.roleSeed(raw.code, srv.no, srv.locationId);
-              view.players.forEach(function (p) { if (!p.isSpy) p.role = SP.roleForRound(rseed, loc.country, p.id); });
-            }
-          }
-        } else {
-          // Spy while playing: keep the redacted round and strip any country-specific roles.
-          view.round = Object.assign({}, srv);
-          view.players.forEach(function (p) { if (!p.isSpy) p.role = null; });
-        }
-      }
-    }
-    view.regionReady = region.length ? regionReady : true;
-    return view;
-  }
+  // Display metadata only; locations and roles for every pack come from the server.
+  var ALL_PACKS = ["vn", "us", "jp", "we", "ussr"];
+  Object.assign(CNAMES, {
+    "uk": "United Kingdom",
+    "ie": "Ireland",
+    "fr": "France",
+    "de": "Germany",
+    "nl": "Netherlands",
+    "be": "Belgium",
+    "ch": "Switzerland",
+    "pt": "Portugal",
+    "es": "Spain",
+    "it": "Italy",
+    "su": "Soviet Union",
+    "pl": "Poland",
+    "dd": "East Germany",
+    "cs": "Czechoslovakia",
+    "hu": "Hungary",
+    "ro": "Romania",
+    "bg": "Bulgaria",
+    "we": "West Europe",
+    "ussr": "USSR"
+  });
+  Object.assign(FLAG_SVG, {
+    "uk": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"United Kingdom\"><rect width=\"30\" height=\"20\" fill=\"#012169\"/><path d=\"M0 0l30 20M30 0L0 20\" stroke=\"#fff\" stroke-width=\"4\"/><path d=\"M0 0l30 20M30 0L0 20\" stroke=\"#c8102e\" stroke-width=\"2\"/><path d=\"M15 0v20M0 10h30\" stroke=\"#fff\" stroke-width=\"6\"/><path d=\"M15 0v20M0 10h30\" stroke=\"#c8102e\" stroke-width=\"3.2\"/></svg>",
+    "ie": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Ireland\"><rect width=\"10\" height=\"20\" fill=\"#169b62\"/><rect x=\"10\" width=\"10\" height=\"20\" fill=\"#fff\"/><rect x=\"20\" width=\"10\" height=\"20\" fill=\"#ff883e\"/></svg>",
+    "fr": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"France\"><rect width=\"10\" height=\"20\" fill=\"#002395\"/><rect x=\"10\" width=\"10\" height=\"20\" fill=\"#fff\"/><rect x=\"20\" width=\"10\" height=\"20\" fill=\"#ed2939\"/></svg>",
+    "de": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Germany\"><rect width=\"30\" height=\"6.67\" fill=\"#000\"/><rect y=\"6.67\" width=\"30\" height=\"6.67\" fill=\"#dd0000\"/><rect y=\"13.33\" width=\"30\" height=\"6.67\" fill=\"#ffce00\"/></svg>",
+    "nl": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Netherlands\"><rect width=\"30\" height=\"6.67\" fill=\"#ae1c28\"/><rect y=\"6.67\" width=\"30\" height=\"6.67\" fill=\"#fff\"/><rect y=\"13.33\" width=\"30\" height=\"6.67\" fill=\"#21468b\"/></svg>",
+    "be": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Belgium\"><rect width=\"10\" height=\"20\" fill=\"#000\"/><rect x=\"10\" width=\"10\" height=\"20\" fill=\"#fae042\"/><rect x=\"20\" width=\"10\" height=\"20\" fill=\"#ed2939\"/></svg>",
+    "ch": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Switzerland\"><rect width=\"30\" height=\"20\" fill=\"#d52b1e\"/><rect x=\"13\" y=\"4\" width=\"4\" height=\"12\" fill=\"#fff\"/><rect x=\"9\" y=\"8\" width=\"12\" height=\"4\" fill=\"#fff\"/></svg>",
+    "pt": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Portugal\"><rect width=\"12\" height=\"20\" fill=\"#046a38\"/><rect x=\"12\" width=\"18\" height=\"20\" fill=\"#da291c\"/><circle cx=\"12\" cy=\"10\" r=\"3.6\" fill=\"#ffe900\"/><circle cx=\"12\" cy=\"10\" r=\"1.7\" fill=\"#da291c\"/></svg>",
+    "es": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Spain\"><rect width=\"30\" height=\"5\" fill=\"#aa151b\"/><rect y=\"5\" width=\"30\" height=\"10\" fill=\"#f1bf00\"/><rect y=\"15\" width=\"30\" height=\"5\" fill=\"#aa151b\"/><circle cx=\"8\" cy=\"10\" r=\"2.2\" fill=\"#aa151b\"/></svg>",
+    "it": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Italy\"><rect width=\"10\" height=\"20\" fill=\"#009246\"/><rect x=\"10\" width=\"10\" height=\"20\" fill=\"#fff\"/><rect x=\"20\" width=\"10\" height=\"20\" fill=\"#ce2b37\"/></svg>",
+    "su": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Soviet Union\"><rect width=\"30\" height=\"20\" fill=\"#cc0000\"/><polygon fill=\"#ffd700\" points=\"8.50,2.50 9.56,5.04 12.30,5.26 10.21,7.06 10.85,9.74 8.50,8.30 6.15,9.74 6.79,7.06 4.70,5.26 7.44,5.04\"/><path d=\"M12 15c4.5 2 9-1 10.5-6\" fill=\"none\" stroke=\"#ffd700\" stroke-width=\"1.7\" stroke-linecap=\"round\"/><path d=\"M13 15.5l6.5-7.5\" stroke=\"#ffd700\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>",
+    "pl": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Poland\"><rect width=\"30\" height=\"10\" fill=\"#fff\"/><rect y=\"10\" width=\"30\" height=\"10\" fill=\"#dc143c\"/></svg>",
+    "dd": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"East Germany\"><rect width=\"30\" height=\"6.67\" fill=\"#000\"/><rect y=\"6.67\" width=\"30\" height=\"6.67\" fill=\"#dd0000\"/><rect y=\"13.33\" width=\"30\" height=\"6.67\" fill=\"#ffce00\"/><circle cx=\"15\" cy=\"10\" r=\"3.4\" fill=\"#ffce00\" stroke=\"#000\" stroke-width=\".8\"/><circle cx=\"15\" cy=\"10\" r=\"1.4\" fill=\"#dd0000\"/></svg>",
+    "cs": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Czechoslovakia\"><rect width=\"30\" height=\"10\" fill=\"#fff\"/><rect y=\"10\" width=\"30\" height=\"10\" fill=\"#d7141a\"/><polygon points=\"0,0 12,10 0,20\" fill=\"#11457e\"/></svg>",
+    "hu": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Hungary\"><rect width=\"30\" height=\"6.67\" fill=\"#ce2939\"/><rect y=\"6.67\" width=\"30\" height=\"6.67\" fill=\"#fff\"/><rect y=\"13.33\" width=\"30\" height=\"6.67\" fill=\"#477050\"/></svg>",
+    "ro": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Romania\"><rect width=\"10\" height=\"20\" fill=\"#002b7f\"/><rect x=\"10\" width=\"10\" height=\"20\" fill=\"#fcd116\"/><rect x=\"20\" width=\"10\" height=\"20\" fill=\"#ce1126\"/></svg>",
+    "bg": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Bulgaria\"><rect width=\"30\" height=\"6.67\" fill=\"#fff\"/><rect y=\"6.67\" width=\"30\" height=\"6.67\" fill=\"#00966e\"/><rect y=\"13.33\" width=\"30\" height=\"6.67\" fill=\"#d62612\"/></svg>",
+    "we": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"West Europe\"><rect width=\"30\" height=\"20\" fill=\"#003399\"/><circle cx=\"15.00\" cy=\"4.40\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"17.80\" cy=\"5.15\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"19.85\" cy=\"7.20\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"20.60\" cy=\"10.00\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"19.85\" cy=\"12.80\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"17.80\" cy=\"14.85\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"15.00\" cy=\"15.60\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"12.20\" cy=\"14.85\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"10.15\" cy=\"12.80\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"9.40\" cy=\"10.00\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"10.15\" cy=\"7.20\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"12.20\" cy=\"5.15\" r=\".95\" fill=\"#ffcc00\"/></svg>",
+    "ussr": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"USSR\"><rect width=\"30\" height=\"20\" fill=\"#b3131b\"/><polygon fill=\"#ffd700\" points=\"15.00,4.50 16.45,8.00 20.23,8.30 17.35,10.76 18.23,14.45 15.00,12.47 11.77,14.45 12.65,10.76 9.77,8.30 13.55,8.00\"/><circle cx=\"15\" cy=\"10\" r=\"2.4\" fill=\"#b3131b\"/></svg>"
+  });
+  function flag(c) { return FLAG_SVG[c] || "🏳️"; }
 
   // cross-offs are local to this phone, per room + round
   function crossKey() { return state ? state.code + ":" + (state.round ? state.round.no : 0) : ""; }
@@ -461,7 +176,7 @@
       applyState(s);
     }).catch(function (e) {
       if (/not in this room|Room not found|Missing player/i.test(e.message || "")) {
-        saveSession(null); state = null; rawState = null; view = "home"; stopPolling(); rtDisconnect();
+        saveSession(null); state = null; view = "home"; stopPolling();
         homeError = "That room has ended.";
         render(true);
       } else {
@@ -475,21 +190,16 @@
     var prevRound = state && state.round && state.round.no;
     var prevCode = state && state.code;
     if (s.serverNow) { clockOffset = new Date(s.serverNow).getTime() - Date.now(); recvAt = Date.now(); }
-    rawState = s;
-    state = buildView(s);
+    state = s;
     view = "room";
     if (prevCode !== s.code || prevRound !== (s.round && s.round.no) || (prevPhase && prevPhase !== s.phase && s.phase === "playing")) {
       peeking = false; guessOpen = false; guessPick = null; confirmReveal = false;
     }
     loadCrossed();
     render(false);
-    rtConnect(s.code);
-    maybeBroadcastPacks();
-    if (!isLeaderMe()) tryAck();
-    maybeAbortRegionRound();
   }
 
-  function act(fn, extra, okMsg, onFail) {
+  function act(fn, extra, okMsg) {
     if (busy) return Promise.resolve();
     busy = true; render(true);
     return authed(fn, extra).then(function (s) {
@@ -498,7 +208,6 @@
       if (okMsg) toast(okMsg);
     }).catch(function (e) {
       busy = false;
-      if (onFail) onFail(e);
       toast(cleanError(e));
       render(true);
       refresh();
@@ -531,9 +240,7 @@
   // ---------- rendering ----------
   function sig() {
     if (view !== "room" || !state) return JSON.stringify(["home", homeTab, pendingRoom, homeError, busy, !!session]);
-    var gate = state.mode === "region" ? regionGate() : null;
-    var gateSig = gate ? [rt.joined, gate.ok, gate.waiting.map(function (p) { return p.id; }).join(",")] : [rt.joined];
-    return JSON.stringify([state, busy, offline, peeking, guessOpen, guessPick, confirmReveal, crossed, gateSig]);
+    return JSON.stringify([state, busy, offline, peeking, guessOpen, guessPick, confirmReveal, crossed]);
   }
   function captureInputs() {
     var n = document.getElementById("inp-name"); if (n) draft.name = n.value;
@@ -553,7 +260,7 @@
   function renderHome() {
     var joinMode = homeTab === "join";
     var h = '<div class="hero"><div class="spy">🕵️</div><h1 class="display">SPYFALL</h1>' +
-      '<div class="edition">' + flag('vn') + ' Vietnam · ' + flag('us') + ' USA · ' + flag('jp') + ' Japan</div>' +
+      '<div class="edition">' + flag('vn') + ' Vietnam · ' + flag('us') + ' USA · ' + flag('jp') + ' Japan · ' + flag('we') + ' West Europe · ' + flag('ussr') + ' USSR</div>' +
       '<p>Everyone knows the secret location — except the spy. Ask sneaky questions, blend in, and figure out who doesn\'t belong.</p></div>';
     if (session && !pendingRoom) {
       h += '<div class="card"><h2>Welcome back' + (session.name ? ", " + esc(session.name) : "") + '!</h2><p class="hint" style="text-align:left">You were in room <b>' + esc(session.code) + '</b>.</p>' +
@@ -584,7 +291,7 @@
   }
 
   function topbar() {
-    return '<div class="topbar"><div class="brand">🕵️ SPY<span>FALL</span> ' + activePackIcons() + '</div><button class="linkbtn" data-act="leave">Leave room</button></div>';
+    return '<div class="topbar"><div class="brand">🕵️ SPY<span>FALL</span> ' + flag('vn') + flag('us') + flag('jp') + flag('we') + flag('ussr') + '</div><button class="linkbtn" data-act="leave">Leave room</button></div>';
   }
 
   function playerList(showScore) {
@@ -608,47 +315,14 @@
     h += '<div class="card"><h2>Players (' + n + '/10)</h2>' + playerList(true) + (n < 2 ? '<p class="hint">Waiting for at least one more player…</p>' : "") + '</div>';
 
     var packs = st.packs || [];
-    var regionMode = state.mode === "region";
-    var dis = leader ? "" : " disabled";
     h += '<div class="card' + (leader ? "" : " readonly") + '"><h2>Location packs</h2><div class="opts">';
-    SP.CLASSIC_PACKS.forEach(function (c) {
-      var on = !regionMode && packs.indexOf(c) >= 0;
-      h += '<button class="chip pack' + (on ? " on" : "") + '" data-act="pack" data-c="' + c + '"' + dis + '>' + (on ? "✓ " : "") + flag(c) + " " + esc(CNAMES[c]) + '</button>';
+    ALL_PACKS.map(function (c) { return [c]; }).forEach(function (x) {
+      var c = x[0], on = packs.indexOf(c) >= 0;
+      h += '<button class="chip pack' + (on ? " on" : "") + '" data-act="pack" data-c="' + c + '"' + (leader ? "" : " disabled") + '>' + (on ? "✓ " : "") + flag(c) + " " + CNAMES[c] + '</button>';
     });
-    var all = !regionMode && packs.length === SP.CLASSIC_PACKS.length;
-    h += '<button class="chip pack' + (all ? " on" : "") + '" data-act="pack-all"' + dis + '>' + (all ? "🌏 All Mixed (VN + US + JP)" : "🌏 Mix all three") + '</button>';
-    h += '</div><div class="poolsep">or region pools</div><div class="opts">';
-    SP.REGION_PACKS.forEach(function (c) {
-      var on = regionMode && packs.indexOf(c) >= 0;
-      h += '<button class="chip pack' + (on ? " on" : "") + '" data-act="pool" data-c="' + c + '"' + dis + '>' + (on ? "✓ " : "") + SP.packIcon(c) + " " + esc(SP.packName(c)) + '</button>';
-    });
-    var both = regionMode && packs.length === SP.REGION_PACKS.length;
-    h += '<button class="chip pack' + (both ? " on" : "") + '" data-act="pool-all"' + dis + '>' + (both ? "🌍 Both Pools Selected" : "🌍 Select Both Pools") + '</button>';
-    h += '</div><div class="pooldesc">' +
-      '<div><b>' + SP.packIcon("we") + ' West Europe:</b> ' + esc(SP.packCountriesText("we")) + '.</div>' +
-      '<div><b>' + SP.packIcon("sw") + ' The Second World:</b> ' + esc(SP.packCountriesText("sw")) + '. <span class="muted">(USSR and its satellite states)</span></div>' +
-      '</div>';
-    h += '<p class="hint" id="loc-count">' + (regionMode && !state.regionReady ? "Syncing locations with the room…" : state.locations.length + " locations in play") + '</p>';
-    var gate = regionMode ? regionGate() : null;
-    if (regionMode) {
-      if (leader) {
-        h += '<div class="gate ' + (gate.ok && rt.joined ? "ok" : "wait") + '" id="region-gate">';
-        h += '<b>' + (gate.ok && rt.joined ? "✓ Region pools confirmed by everyone" : "⏳ Region pools need confirmation from everyone") + '</b>';
-        h += '<ul class="sync-list">' + state.players.map(function (p) {
-          var ok = gate.confirmed.indexOf(p.id) >= 0 && rt.joined;
-          return '<li class="' + (ok ? "ok" : "wait") + '">' + (ok ? "✓" : "⏳") + " " + esc(p.name) + (p.id === me.id ? " (you)" : "") + '</li>';
-        }).join("") + '</ul>';
-        if (!rt.joined) h += '<div class="gatewarn">Live sync is unavailable right now, so region rounds are blocked. Classic packs still work — or reconnect and try again.</div>';
-        else if (!state.regionReady) h += '<div class="gatewarn">Syncing the room server to the selected pools…</div>';
-        else if (!gate.ok) h += '<div class="gatewarn">Waiting for everyone to load the updated page and confirm the pools. Old or cached clients never confirm — ask them to refresh.</div>';
-        h += '</div>';
-      } else {
-        var ownOk = rt.joined && state.regionReady;
-        h += '<div class="gate ' + (ownOk ? "ok" : "wait") + '" id="region-gate"><b>' + (ownOk ? "✓ Your device is synced to the region pools" : "⏳ Syncing region pools…") + '</b>' +
-          '<div class="gatewarn">' + (ownOk ? "The Room Leader can start only after every player confirms. Keep this page open." : "Keep this page open — the Room Leader is waiting for your confirmation.") + '</div></div>';
-      }
-      h += '<p class="hint">Region rooms stay on region pools. To play classic packs, leave and create a new room.</p>';
-    }
+    var all = ALL_PACKS.every(function (c) { return packs.indexOf(c) >= 0; });
+    h += '<button class="chip pack' + (all ? " on" : "") + '" data-act="pack-all"' + (leader ? "" : " disabled") + '>' + (all ? "🌏 All Mixed" : "🌏 Mix all") + '</button>';
+    h += '</div><p class="hint" id="loc-count">' + state.locations.length + ' locations in play</p>';
     h += '<h2 style="margin-top:16px">Number of spies</h2><div class="opts">' +
       [1, 2].map(function (k) { return '<button class="chip' + (st.spyCount === k ? " on" : "") + '" data-act="spies" data-n="' + k + '"' + (leader ? "" : " disabled") + '>' + (k === 1 ? "🕵️ 1 Spy" : "🕵️🕵️ 2 Spies") + '</button>'; }).join("") + '</div>';
     h += '<h2 style="margin-top:16px">Round timer</h2><div class="opts">' +
@@ -657,10 +331,8 @@
     h += '</div>';
 
     if (leader) {
-      var regionOk = !regionMode || !!(gate && gate.ok && rt.joined && state.regionReady);
-      h += '<button class="btn primary mt" data-act="start"' + (n < 2 || busy || !regionOk ? " disabled" : "") + '>▶ Start Game</button>';
+      h += '<button class="btn primary mt" data-act="start"' + (n < 2 || busy ? " disabled" : "") + '>▶ Start Game</button>';
       if (n < 2) h += '<p class="hint">Need at least 2 players to start.</p>';
-      else if (!regionOk) h += '<p class="hint">Region rounds start only after every player confirms the selected pools.</p>';
     } else {
       var lname = (state.players.filter(function (p) { return p.isLeader; })[0] || {}).name || "the leader";
       h += '<div class="card" style="text-align:center">⏳ Waiting for <b>' + esc(lname) + '</b> to start the game…</div>';
@@ -702,15 +374,8 @@
 
   function renderPlaying() {
     var me = state.you, r = state.round, leader = me.isLeader;
-    var h = topbar();
-    if (state.mode === "region" && !state.regionReady) {
-      return h + '<div class="card gate wait" id="region-sync"><b>⏳ Region pools are not synced on this device</b>' +
-        '<p class="hint">The secret stays hidden until this page matches the room\'s selected pools. If this persists, ask the Room Leader to end the round.</p></div>';
-    }
-    if (state.mode === "region" && !rt.joined) {
-      h += '<div class="gatewarn" style="margin-top:10px">Live sync lost — keep this page open. The Room Leader may end the round if the player list changes.</div>';
-    }
     var rem = remainingMs();
+    var h = topbar();
     h += '<div class="timer' + (r.paused ? " paused" : "") + (rem < 60000 ? " low" : "") + '" id="timer"><span class="t" id="timer-val">' + fmt(rem) + '</span>' +
       (r.paused ? '<span class="badge">⏸ Paused</span>' : "") + '<span class="badge">Round ' + r.no + '</span><span class="badge">' + (r.spyCount > 1 ? "🕵️🕵️ 2 spies" : "🕵️ 1 spy") + '</span></div>';
     if (r.firstAskerName) {
@@ -768,12 +433,8 @@
 
   function renderReveal() {
     var r = state.round, me = state.you, leader = me.isLeader;
-    var h = topbar();
-    if (state.mode === "region" && !state.regionReady) {
-      return h + '<div class="card gate wait" id="region-sync"><b>⏳ Region pools are still syncing on this device</b>' +
-        '<p class="hint">This page has not matched the room\'s selected pools yet, so the result stays hidden for a moment. It will appear automatically.</p></div>';
-    }
     var spies = r.spies || [];
+    var h = topbar();
     h += '<div class="card reveal-head"><div class="big">' + flag(r.country) + '</div><div class="hint" style="margin:0">The secret location was</div>' +
       '<div class="loc">' + esc(r.emoji ? r.emoji + " " : "") + esc(r.locationName) + '</div>' +
       '<div class="outcome ' + esc(r.outcome || "") + '">' + (r.outcome === "spies" ? "🕵️ " : r.outcome === "locals" ? "🎉 " : "🔎 ") + esc(r.reason || "") + '</div>' +
@@ -783,10 +444,7 @@
         '<span class="rl">' + (p.isSpy ? "🕵️ SPY" : esc(p.role || "")) + '</span><span class="sc">' + p.score + ' pt</span></li>';
     }).join("") + '</ul></div>';
     if (leader) {
-      var gate = state.mode === "region" ? regionGate() : { ok: true };
-      var canStart = state.mode !== "region" || !!(gate.ok && rt.joined && state.regionReady);
-      h += '<button class="btn primary mt" data-act="start"' + (busy || !canStart ? " disabled" : "") + '>🔁 New Round (Keep Room)</button>';
-      if (!canStart) h += '<p class="hint">Waiting for every player to confirm the region pools before the next round…</p>';
+      h += '<button class="btn primary mt" data-act="start"' + (busy ? " disabled" : "") + '>🔁 New Round (Keep Room)</button>';
       h += '<button class="btn ghost mt" data-act="lobby">⚙ Back to Lobby (settings / new players)</button>';
     } else {
       h += '<div class="card" style="text-align:center">⏳ Waiting for the Room Leader to start the next round…</div>';
@@ -828,40 +486,6 @@
     }).catch(function (e) { busy = false; homeError = cleanError(e); render(true); });
   }
 
-  function applySelection(packs) {
-    if (!state || busy) return;
-    var code = state.code;
-    var prev = (packsByRoom[code] || []).slice();
-    var region = SP.REGION_PACKS.filter(function (p) { return packs.indexOf(p) >= 0; });
-    var classic = SP.CLASSIC_PACKS.filter(function (p) { return packs.indexOf(p) >= 0; });
-    // Guests that joined a region room keep that pool selection. Switching the same
-    // room back to classic could leave them on a stale region map when live sync is
-    // missing, so only a lone host in a fresh lobby may revert; otherwise use a new room.
-    if (state.mode === "region" && !region.length) {
-      var aloneFresh = state.players.length === 1 && rawState && rawState.phase === "lobby" && !rawState.round;
-      if (!aloneFresh) {
-        toast("Region rooms stay on region pools. Leave and create a new room for classic packs.");
-        render(true);
-        return;
-      }
-    }
-    rememberRoomPacks(code, region);
-    syncUrl();
-    hostAnnounceNow(region);
-    // Region pools use a same-size classic carrier (26 / 13 / 39 locations) so the
-    // existing server draw, guess verdicts and scores stay authoritative.
-    var serverPacks = region.length ? SP.carrierPacksFor(region) : classic;
-    act("spyfall_settings", {
-      p_packs: serverPacks,
-      p_spy_count: state.settings.spyCount,
-      p_timer_minutes: state.settings.timerMinutes
-    }, "", function () {
-      rememberRoomPacks(code, prev);
-      syncUrl();
-      hostAnnounceNow(prev);
-    });
-  }
-
   app.addEventListener("submit", function (ev) {
     var f = ev.target.closest("form");
     if (!f) return;
@@ -892,7 +516,7 @@
     else if (a === "forget") { saveSession(null); render(true); }
     else if (a === "leave") {
       if (!confirm("Leave this room?")) return;
-      saveSession(null); state = null; rawState = null; view = "home"; stopPolling(); rtDisconnect(); peeking = false; guessOpen = false;
+      saveSession(null); state = null; view = "home"; stopPolling(); peeking = false; guessOpen = false;
       try { history.replaceState(null, "", location.pathname); } catch (e) {}
       render(true);
     }
@@ -903,42 +527,19 @@
       else { fallbackCopy(url); done(); }
     }
     else if (a === "share-link") {
-      navigator.share({ title: "Spyfall VN · USA · JP", text: "Join my Spyfall room " + state.code, url: joinUrl(state.code) }).catch(function () {});
+      navigator.share({ title: "Spyfall VN · USA · JP · West Europe · USSR", text: "Join my Spyfall room " + state.code, url: joinUrl(state.code) }).catch(function () {});
     }
     else if (a === "pack") {
-      var c = t.getAttribute("data-c");
-      if (state.mode === "region") { applySelection([c]); }
-      else {
-        var packs = (state.settings.packs || []).slice();
-        var i = packs.indexOf(c);
-        if (i >= 0) packs.splice(i, 1); else packs.push(c);
-        if (!packs.length) { toast("Keep at least one pack!"); return; }
-        applySelection(packs);
-      }
+      var c = t.getAttribute("data-c"), packs = (state.settings.packs || []).slice();
+      var i = packs.indexOf(c);
+      if (i >= 0) packs.splice(i, 1); else packs.push(c);
+      if (!packs.length) { toast("Keep at least one pack!"); return; }
+      act("spyfall_settings", { p_packs: packs, p_spy_count: state.settings.spyCount, p_timer_minutes: state.settings.timerMinutes });
     }
-    else if (a === "pack-all") applySelection(SP.CLASSIC_PACKS.slice());
-    else if (a === "pool") {
-      var pc = t.getAttribute("data-c");
-      if (state.mode !== "region") { applySelection([pc]); }
-      else {
-        var rpacks = (state.settings.packs || []).slice();
-        var ri = rpacks.indexOf(pc);
-        if (ri >= 0) rpacks.splice(ri, 1); else rpacks.push(pc);
-        if (!rpacks.length) { toast("Keep at least one pool!"); return; }
-        applySelection(rpacks);
-      }
-    }
-    else if (a === "pool-all") applySelection(SP.REGION_PACKS.slice());
-    else if (a === "spies") act("spyfall_settings", { p_packs: serverPacksForSettings(), p_spy_count: +t.getAttribute("data-n"), p_timer_minutes: state.settings.timerMinutes });
-    else if (a === "timer") act("spyfall_settings", { p_packs: serverPacksForSettings(), p_spy_count: state.settings.spyCount, p_timer_minutes: +t.getAttribute("data-n") });
-    else if (a === "start") {
-      if (state.mode === "region") {
-        if (!rt.joined) { toast("Live sync is unavailable — region rounds are blocked. Use classic packs or check your connection."); render(true); return; }
-        if (!state.regionReady) { toast("Region pools are still syncing. Try again in a moment."); return; }
-        if (!regionGate().ok) { toast("Waiting for every player to confirm the region pools…"); render(true); return; }
-      }
-      act("spyfall_start");
-    }
+    else if (a === "pack-all") act("spyfall_settings", { p_packs: ALL_PACKS.slice(), p_spy_count: state.settings.spyCount, p_timer_minutes: state.settings.timerMinutes });
+    else if (a === "spies") act("spyfall_settings", { p_packs: state.settings.packs, p_spy_count: +t.getAttribute("data-n"), p_timer_minutes: state.settings.timerMinutes });
+    else if (a === "timer") act("spyfall_settings", { p_packs: state.settings.packs, p_spy_count: state.settings.spyCount, p_timer_minutes: +t.getAttribute("data-n") });
+    else if (a === "start") act("spyfall_start");
     else if (a === "lobby") act("spyfall_lobby");
     else if (a === "pause") act("spyfall_pause", { p_pause: true });
     else if (a === "resume") act("spyfall_pause", { p_pause: false });
@@ -955,20 +556,7 @@
     else if (a === "guess-open") { guessOpen = true; guessPick = null; render(true); }
     else if (a === "guess-close") { if (t.classList.contains("modal") && ev.target !== t) return; guessOpen = false; render(true); }
     else if (a === "guess-pick") { guessPick = t.getAttribute("data-id"); render(true); }
-    else if (a === "guess-confirm") {
-      if (!guessPick) return;
-      guessOpen = false;
-      if (state.mode === "region") {
-        if (!state.regionReady) { toast("Region pools are not synced yet."); render(true); return; }
-        var gidx = -1;
-        for (var gi = 0; gi < state.locations.length; gi++) if (state.locations[gi].id === guessPick) { gidx = gi; break; }
-        var gid = gidx >= 0 ? SP.serverIdForCustomIndex(state.rawLocations, gidx) : null;
-        if (!gid) { toast("Could not send that guess. Try again."); return; }
-        act("spyfall_guess", { p_location: gid });
-      } else {
-        act("spyfall_guess", { p_location: guessPick });
-      }
-    }
+    else if (a === "guess-confirm") { if (!guessPick) return; guessOpen = false; act("spyfall_guess", { p_location: guessPick }); }
   });
 
   function fallbackCopy(text) {
@@ -985,8 +573,6 @@
   // ---------- boot ----------
   pendingRoom = roomFromUrl();
   if (pendingRoom) {
-    var lp = linkPacksFromUrl();
-    if (lp.length) rememberRoomPacks(pendingRoom, lp);
     homeTab = "join";
     if (session && session.code !== pendingRoom) {
       // scanning a different room: offer to join it fresh
