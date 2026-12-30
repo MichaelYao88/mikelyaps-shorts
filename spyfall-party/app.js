@@ -102,6 +102,7 @@
     "cs": "Czechoslovakia",
     "hu": "Hungary",
     "ro": "Romania",
+    "ru": "Russia",
     "bg": "Bulgaria",
     "we": "West Europe",
     "ussr": "USSR",
@@ -133,6 +134,7 @@
     "famous": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Famous Places\"><rect width=\"30\" height=\"20\" fill=\"#176b87\"/><circle cx=\"15\" cy=\"10\" r=\"7\" fill=\"#7dd3c7\" stroke=\"#fff\" stroke-width=\"1.2\"/><ellipse cx=\"15\" cy=\"10\" rx=\"3\" ry=\"7\" fill=\"none\" stroke=\"#176b87\" stroke-width=\"1.1\"/><path d=\"M8 10h14M10 6h10M10 14h10\" stroke=\"#176b87\" stroke-width=\"1\"/></svg>",
     "sensitive": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Sensitive\"><rect width=\"30\" height=\"20\" fill=\"#703887\"/><path d=\"M16.5 3 9 11h5l-1.5 6L22 8h-5.5z\" fill=\"#fff\"/></svg>"
   });
+  FLAG_SVG.ru = "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Russia\"><rect width=\"30\" height=\"20\" fill=\"#fff\"/><rect y=\"6.6667\" width=\"30\" height=\"6.6667\" fill=\"#0039a6\"/><rect y=\"13.3333\" width=\"30\" height=\"6.6667\" fill=\"#d52b1e\"/></svg>";
   function flag(c) { return FLAG_SVG[c] || "🏳️"; }
 
   // cross-offs are local to this phone, per room + round
