@@ -1,4 +1,4 @@
-/* Spyfall: Vietnam / USA / Japan / West Europe / USSR Edition — party game client.
+/* Spyfall: Vietnam / USA / Japan / West Europe / USSR / Famous Places / Sensitive Edition — party game client.
    Talks to Supabase RPCs over plain HTTPS and polls for sync (~1.5s). */
 (function () {
   "use strict";
@@ -84,7 +84,7 @@
     jp: '<svg class="flg" viewBox="0 0 30 20" aria-label="Japan"><rect width="30" height="20" fill="#fff" stroke="#ddd" stroke-width=".6"/><circle cx="15" cy="10" r="6" fill="#bc002d"/></svg>'
   };
   // Display metadata only; locations and roles for every pack come from the server.
-  var ALL_PACKS = ["vn", "us", "jp", "we", "ussr"];
+  var ALL_PACKS = ["vn", "us", "jp", "we", "ussr", "famous", "sensitive"];
   Object.assign(CNAMES, {
     "uk": "United Kingdom",
     "ie": "Ireland",
@@ -104,7 +104,9 @@
     "ro": "Romania",
     "bg": "Bulgaria",
     "we": "West Europe",
-    "ussr": "USSR"
+    "ussr": "USSR",
+    "famous": "Famous Places",
+    "sensitive": "Sensitive"
   });
   Object.assign(FLAG_SVG, {
     "uk": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"United Kingdom\"><rect width=\"30\" height=\"20\" fill=\"#012169\"/><path d=\"M0 0l30 20M30 0L0 20\" stroke=\"#fff\" stroke-width=\"4\"/><path d=\"M0 0l30 20M30 0L0 20\" stroke=\"#c8102e\" stroke-width=\"2\"/><path d=\"M15 0v20M0 10h30\" stroke=\"#fff\" stroke-width=\"6\"/><path d=\"M15 0v20M0 10h30\" stroke=\"#c8102e\" stroke-width=\"3.2\"/></svg>",
@@ -126,6 +128,10 @@
     "bg": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Bulgaria\"><rect width=\"30\" height=\"6.67\" fill=\"#fff\"/><rect y=\"6.67\" width=\"30\" height=\"6.67\" fill=\"#00966e\"/><rect y=\"13.33\" width=\"30\" height=\"6.67\" fill=\"#d62612\"/></svg>",
     "we": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"West Europe\"><rect width=\"30\" height=\"20\" fill=\"#003399\"/><circle cx=\"15.00\" cy=\"4.40\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"17.80\" cy=\"5.15\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"19.85\" cy=\"7.20\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"20.60\" cy=\"10.00\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"19.85\" cy=\"12.80\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"17.80\" cy=\"14.85\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"15.00\" cy=\"15.60\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"12.20\" cy=\"14.85\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"10.15\" cy=\"12.80\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"9.40\" cy=\"10.00\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"10.15\" cy=\"7.20\" r=\".95\" fill=\"#ffcc00\"/><circle cx=\"12.20\" cy=\"5.15\" r=\".95\" fill=\"#ffcc00\"/></svg>",
     "ussr": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"USSR\"><rect width=\"30\" height=\"20\" fill=\"#b3131b\"/><polygon fill=\"#ffd700\" points=\"15.00,4.50 16.45,8.00 20.23,8.30 17.35,10.76 18.23,14.45 15.00,12.47 11.77,14.45 12.65,10.76 9.77,8.30 13.55,8.00\"/><circle cx=\"15\" cy=\"10\" r=\"2.4\" fill=\"#b3131b\"/></svg>"
+  });
+  Object.assign(FLAG_SVG, {
+    "famous": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Famous Places\"><rect width=\"30\" height=\"20\" fill=\"#176b87\"/><circle cx=\"15\" cy=\"10\" r=\"7\" fill=\"#7dd3c7\" stroke=\"#fff\" stroke-width=\"1.2\"/><ellipse cx=\"15\" cy=\"10\" rx=\"3\" ry=\"7\" fill=\"none\" stroke=\"#176b87\" stroke-width=\"1.1\"/><path d=\"M8 10h14M10 6h10M10 14h10\" stroke=\"#176b87\" stroke-width=\"1\"/></svg>",
+    "sensitive": "<svg class=\"flg\" viewBox=\"0 0 30 20\" aria-label=\"Sensitive\"><rect width=\"30\" height=\"20\" fill=\"#703887\"/><path d=\"M16.5 3 9 11h5l-1.5 6L22 8h-5.5z\" fill=\"#fff\"/></svg>"
   });
   function flag(c) { return FLAG_SVG[c] || "🏳️"; }
 
@@ -260,7 +266,7 @@
   function renderHome() {
     var joinMode = homeTab === "join";
     var h = '<div class="hero"><div class="spy">🕵️</div><h1 class="display">SPYFALL</h1>' +
-      '<div class="edition">' + flag('vn') + ' Vietnam · ' + flag('us') + ' USA · ' + flag('jp') + ' Japan · ' + flag('we') + ' West Europe · ' + flag('ussr') + ' USSR</div>' +
+      '<div class="edition">' + flag('vn') + ' Vietnam · ' + flag('us') + ' USA · ' + flag('jp') + ' Japan · ' + flag('we') + ' West Europe · ' + flag('ussr') + ' USSR · ' + flag('famous') + ' Famous Places · ' + flag('sensitive') + ' Sensitive</div>' +
       '<p>Everyone knows the secret location — except the spy. Ask sneaky questions, blend in, and figure out who doesn\'t belong.</p></div>';
     if (session && !pendingRoom) {
       h += '<div class="card"><h2>Welcome back' + (session.name ? ", " + esc(session.name) : "") + '!</h2><p class="hint" style="text-align:left">You were in room <b>' + esc(session.code) + '</b>.</p>' +
@@ -314,15 +320,7 @@
       '<p class="hint">Scan the QR code or share the link to join!</p></div>';
     h += '<div class="card"><h2>Players (' + n + '/10)</h2>' + playerList(true) + (n < 2 ? '<p class="hint">Waiting for at least one more player…</p>' : "") + '</div>';
 
-    var packs = st.packs || [];
-    h += '<div class="card' + (leader ? "" : " readonly") + '"><h2>Location packs</h2><div class="opts">';
-    ALL_PACKS.map(function (c) { return [c]; }).forEach(function (x) {
-      var c = x[0], on = packs.indexOf(c) >= 0;
-      h += '<button class="chip pack' + (on ? " on" : "") + '" data-act="pack" data-c="' + c + '"' + (leader ? "" : " disabled") + '>' + (on ? "✓ " : "") + flag(c) + " " + CNAMES[c] + '</button>';
-    });
-    var all = ALL_PACKS.every(function (c) { return packs.indexOf(c) >= 0; });
-    h += '<button class="chip pack' + (all ? " on" : "") + '" data-act="pack-all"' + (leader ? "" : " disabled") + '>' + (all ? "🌏 All Mixed" : "🌏 Mix all") + '</button>';
-    h += '</div><p class="hint" id="loc-count">' + state.locations.length + ' locations in play</p>';
+    h += packPicker();
     h += '<h2 style="margin-top:16px">Number of spies</h2><div class="opts">' +
       [1, 2].map(function (k) { return '<button class="chip' + (st.spyCount === k ? " on" : "") + '" data-act="spies" data-n="' + k + '"' + (leader ? "" : " disabled") + '>' + (k === 1 ? "🕵️ 1 Spy" : "🕵️🕵️ 2 Spies") + '</button>'; }).join("") + '</div>';
     h += '<h2 style="margin-top:16px">Round timer</h2><div class="opts">' +
@@ -431,6 +429,20 @@
     return h;
   }
 
+  function packPicker() {
+    var me = state.you, st = state.settings, leader = me.isLeader, h = '';
+    var packs = st.packs || [];
+    h += '<div class="card' + (leader ? "" : " readonly") + '"><h2>Location packs</h2><div class="opts">';
+    ALL_PACKS.map(function (c) { return [c]; }).forEach(function (x) {
+      var c = x[0], on = packs.indexOf(c) >= 0;
+      h += '<button class="chip pack' + (on ? " on" : "") + '" data-act="pack" data-c="' + c + '"' + (leader ? "" : " disabled") + '>' + (on ? "✓ " : "") + flag(c) + " " + CNAMES[c] + '</button>';
+    });
+    var all = ALL_PACKS.every(function (c) { return packs.indexOf(c) >= 0; });
+    h += '<button class="chip pack' + (all ? " on" : "") + '" data-act="pack-all"' + (leader ? "" : " disabled") + '>' + (all ? "🌏 All Mixed (7 packs)" : "🌏 Mix all (7 packs)") + '</button>';
+    h += '</div><p class="hint" id="loc-count">' + state.locations.length + ' locations in play</p>';
+    return h;
+  }
+
   function renderReveal() {
     var r = state.round, me = state.you, leader = me.isLeader;
     var spies = r.spies || [];
@@ -443,6 +455,11 @@
       return '<li class="' + (p.isSpy ? "spy" : "") + '">' + avatar(p, p.isSpy) + '<span class="nm">' + esc(p.name) + (p.id === me.id ? " (you)" : "") + '</span>' +
         '<span class="rl">' + (p.isSpy ? "🕵️ SPY" : esc(p.role || "")) + '</span><span class="sc">' + p.score + ' pt</span></li>';
     }).join("") + '</ul></div>';
+    var picker = packPicker().replace('<div class="card', '<div id="next-packs" class="mt card');
+    picker = picker.replace('<h2>Location packs</h2>', '<h2>Location packs for next round</h2>');
+    picker = picker.replace(' locations in play</p>', ' locations in the next round</p>');
+    if (!leader) picker += '<p class="hint" style="text-align:center">Only the Room Leader can change these.</p>';
+    h += picker + '</div>';
     if (leader) {
       h += '<button class="btn primary mt" data-act="start"' + (busy ? " disabled" : "") + '>🔁 New Round (Keep Room)</button>';
       h += '<button class="btn ghost mt" data-act="lobby">⚙ Back to Lobby (settings / new players)</button>';
@@ -527,7 +544,7 @@
       else { fallbackCopy(url); done(); }
     }
     else if (a === "share-link") {
-      navigator.share({ title: "Spyfall VN · USA · JP · West Europe · USSR", text: "Join my Spyfall room " + state.code, url: joinUrl(state.code) }).catch(function () {});
+      navigator.share({ title: "Spyfall VN · USA · JP · West Europe · USSR · Famous Places · Sensitive", text: "Join my Spyfall room " + state.code, url: joinUrl(state.code) }).catch(function () {});
     }
     else if (a === "pack") {
       var c = t.getAttribute("data-c"), packs = (state.settings.packs || []).slice();
