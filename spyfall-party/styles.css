@@ -93,8 +93,6 @@ input.code{text-transform:uppercase;letter-spacing:.4em;text-align:center;font-s
 .secret .inner{padding:20px 16px;text-align:center}
 .secret .flag{font-size:44px;line-height:1}
 .secret .loc{font-family:Bungee,Nunito,sans-serif;font-size:24px;margin-top:8px;line-height:1.2}
-.secret .rolelbl{color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.1em;margin-top:14px}
-.secret .role{font-size:22px;color:var(--gold);margin-top:4px}
 .secret.isspy{background:linear-gradient(160deg,#5a1530,#1c0d22);border-color:#8a2a4c}
 .secret.isspy .loc{color:#ff8fb3;font-size:28px}
 .secret.isspy .sub{color:#ffd0de;margin-top:10px}

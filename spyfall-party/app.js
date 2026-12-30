@@ -83,7 +83,7 @@
       [1.5,4,6.5,9,11.5].map(function (x, i) { return '<circle cx="' + x + '" cy="' + (i % 2 ? 4.2 : 2.2) + '" r=".7"/><circle cx="' + x + '" cy="' + (i % 2 ? 8.2 : 6.2) + '" r=".7"/>'; }).join("") + '</g></svg>',
     jp: '<svg class="flg" viewBox="0 0 30 20" aria-label="Japan"><rect width="30" height="20" fill="#fff" stroke="#ddd" stroke-width=".6"/><circle cx="15" cy="10" r="6" fill="#bc002d"/></svg>'
   };
-  // Display metadata only; locations and roles for every pack come from the server.
+  // Display metadata only; locations for every pack come from the server.
   var ALL_PACKS = ["vn", "us", "jp", "we", "ussr", "famous", "sensitive"];
   Object.assign(CNAMES, {
     "uk": "United Kingdom",
@@ -291,7 +291,7 @@
     h += '</form>';
     h += '<div class="card"><h3>How to play</h3><ol class="rules">' +
       '<li>3–10 players (2 works for testing). Everyone scans the QR code to join.</li>' +
-      '<li>All players see the secret location and a role — except the spy, who sees nothing.</li>' +
+      '<li>All players see the secret location — except the spy, who sees nothing.</li>' +
       '<li>Take turns asking each other questions about the location. The spy tries to blend in and figure out where you are.</li>' +
       '<li>Vote to accuse someone, or the spy can guess the location to steal the win!</li></ol></div>';
     h += '<div class="foot">2–10 players · No app needed</div>';
@@ -391,7 +391,6 @@
     } else {
       h += '<div class="secret' + (peeking ? " peek" : "") + '" id="secret" data-act="peek"><div class="inner"><div class="flag">' + flag(r.country) + '</div>' +
         '<div class="loc">' + esc(r.emoji ? r.emoji + " " : "") + esc(r.locationName) + '</div>' +
-        '<div class="rolelbl">Your role</div><div class="role">' + esc(me.role || "Local") + '</div>' +
         '</div><div class="shield"><div class="eye">🙈</div><div class="t1">Tap to peek</div><div class="t2">Keep your screen private!</div></div>' +
         (peeking ? '<div class="peektip">Tap to hide</div>' : "") + '</div>';
     }
@@ -453,9 +452,9 @@
       '<div class="loc">' + esc(r.emoji ? r.emoji + " " : "") + esc(r.locationName) + '</div>' +
       '<div class="outcome ' + esc(r.outcome || "") + '">' + (r.outcome === "spies" ? "🕵️ " : r.outcome === "locals" ? "🎉 " : "🔎 ") + esc(r.reason || "") + '</div>' +
       '<p class="hint">' + (spies.length > 1 ? "The spies were " : "The spy was ") + '<b>' + spies.map(function (s) { return esc(s.name); }).join(" & ") + '</b></p></div>';
-    h += '<div class="card"><h2>Everyone\'s roles</h2><ul class="roles">' + state.players.map(function (p) {
+    h += '<div class="card"><h2>Everyone\'s scores</h2><ul class="roles">' + state.players.map(function (p) {
       return '<li class="' + (p.isSpy ? "spy" : "") + '">' + avatar(p, p.isSpy) + '<span class="nm">' + esc(p.name) + (p.id === me.id ? " (you)" : "") + '</span>' +
-        '<span class="rl">' + (p.isSpy ? "🕵️ SPY" : esc(p.role || "")) + '</span><span class="sc">' + p.score + ' pt</span></li>';
+        '<span class="rl">' + (p.isSpy ? "🕵️ SPY" : "") + '</span><span class="sc">' + p.score + ' pt</span></li>';
     }).join("") + '</ul></div>';
     var picker = packPicker().replace('<div class="card', '<div id="next-packs" class="mt card');
     picker = picker.replace('<h2>Location packs</h2>', '<h2>Location packs for next round</h2>');
