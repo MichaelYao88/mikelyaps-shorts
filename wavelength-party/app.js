@@ -1,12 +1,13 @@
-/* Wavelength Party — multiplayer rating & guessing game. Supabase RPCs over plain HTTPS, polling sync. */
+/* Wavelength Party — free-for-all spectrum guessing. Supabase RPCs over plain HTTPS, polling sync. */
 (function () {
   "use strict";
 
   var SUPABASE_URL = "https://fkxbqftqxvgqrtvkpglx.supabase.co";
   var SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZreGJxZnRxeHZncXJ0dmtwZ2x4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI3NDY0MzksImV4cCI6MjEwODMyMjQzOX0.vr-ZWCCLmYlkzGIOpIVq5elFZ-10uijFELNw6ET66Bc";
   var LIVE_URL = "https://michaelyao88.github.io/mikelyaps-shorts/wavelength-party/";
-  var POLL_MS = 1500;
-  var STORE = "wavelengthParty.session.v1";
+  var POLL_MS = 1200;
+  var STORE = "wavelengthParty.session.v2";
+  var BAND = 8.1; // degrees; 4.5% of the 180-degree dial
 
   var app = document.getElementById("app");
   var toastEl = document.getElementById("toast");
@@ -22,24 +23,17 @@
   var pollTimer = null;
   var offline = false;
   var draft = { name: "", code: urlRoom || "" };
-  var pick = null; // local dial selection
+  var pick = 90; // local dial selection, 0..180 degrees
   var pickKey = "";
+  var clueDraft = "";
+  var clueKey = "";
   var confettiFor = "";
+  var dragging = false;
+  var renderPending = false;
 
   if (urlRoom) homeTab = "join";
-  if (session && urlRoom && session.code !== urlRoom) {
-    // scanned a different room: offer to join it
-    session = null;
-  }
+  if (session && urlRoom && session.code !== urlRoom) session = null;
   if (session) view = "room";
-
-  var MODES = [
-    { id: "mix", ic: "🎲", name: "Mix All Modes", desc: "Countries, friend ratings & AI clues, shuffled together" },
-    { id: "countries", ic: "🌍", name: "Countries: Evil → Good", desc: "Rate countries 1 (Evil) to 10 (Good), then guess a friend's rating" },
-    { id: "friends", ic: "🫶", name: "Wavelength: Rate & Guess Friends", desc: "Everyone rates a prompt on a spectrum, then guess the spotlight player" },
-    { id: "ai", ic: "🤖", name: "Wavelength + AI Answers", desc: "Classic spectrums with an AI clue. Guess where the AI placed it" }
-  ];
-  var ROUNDS = [{ n: 5, l: "5" }, { n: 8, l: "8" }, { n: 10, l: "10" }, { n: 0, l: "∞" }];
 
   // ---------- utils ----------
   function esc(s) {
@@ -78,11 +72,9 @@
   function roomFromUrl() {
     try { var r = new URL(location.href).searchParams.get("room") || ""; return r.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4); } catch (e) { return ""; }
   }
-  function kindLabel(k) { return k === "country" ? "🌍 Country rating" : k === "friend" ? "🫶 Friend rating" : "🤖 AI clue"; }
-  function roundLabel() {
-    if (!state) return "";
-    return "Round " + state.roundNo + (state.roundsTotal ? " / " + state.roundsTotal : "");
-  }
+  function clamp(v) { return Math.max(0, Math.min(180, v)); }
+  function round1(v) { return Math.round(v * 10) / 10; }
+  function ptsClass(p) { return "pts p" + (p || 0); }
 
   // ---------- api ----------
   function rpc(fn, args) {
@@ -106,10 +98,14 @@
 
   function setState(s) {
     if (!s) return;
+    if (state && s.code === state.code && s.gameNo === state.gameNo && s.version < state.version) return;
     state = s;
     view = "room";
-    var sig = JSON.stringify(s) + "|" + pick + "|" + offline;
-    if (sig !== lastSig) { lastSig = sig; render(); }
+    var sig = JSON.stringify(s) + "|" + offline;
+    if (sig !== lastSig) {
+      lastSig = sig;
+      if (dragging) renderPending = true; else render();
+    }
   }
 
   function poll() {
@@ -122,7 +118,7 @@
       if (e && /not in this room|Room not found/i.test(e.message || "")) {
         saveSession(null); state = null; view = "home"; homeError = "That room is gone."; render();
       } else {
-        if (!offline) { offline = true; lastSig = ""; render(); }
+        if (!offline) { offline = true; lastSig = ""; if (!dragging) render(); }
       }
     }).then(function () { pollTimer = setTimeout(poll, POLL_MS); });
   }
@@ -132,72 +128,143 @@
     busy = true;
     return authed(fn, extra).then(function (s) { if (after) after(s); }).catch(function (e) {
       toast(cleanError(e));
-    }).then(function () { busy = false; lastSig = ""; render(); });
+      if (session) return rpc("spectrum_state", { p_code: session.code, p_token: session.token }).then(setState).catch(function () {});
+    }).then(function () { busy = false; lastSig = ""; if (!dragging) render(); });
   }
 
   // ---------- dial ----------
-  // Semicircle dial. value 1..10 maps across 180deg..0deg.
-  function angleFor(v) { return Math.PI - ((v - 1) / 9) * Math.PI; }
-  function pt(v, r, cx, cy) { var a = angleFor(v); return [cx + r * Math.cos(a), cy - r * Math.sin(a)]; }
-  function arcPath(v1, v2, r, cx, cy) {
-    var p1 = pt(v1, r, cx, cy), p2 = pt(v2, r, cx, cy);
-    return "M" + p1[0].toFixed(2) + " " + p1[1].toFixed(2) + " A" + r + " " + r + " 0 0 1 " + p2[0].toFixed(2) + " " + p2[1].toFixed(2);
+  // Semicircle dial. value 0..180 degrees; 0 = far left, 180 = far right.
+  var CX = 200, CY = 200, R = 150, W = 54;
+  function rad(v) { return Math.PI - (v / 180) * Math.PI; }
+  function pt(v, r) { var a = rad(v); return [CX + r * Math.cos(a), CY - r * Math.sin(a)]; }
+  function f(n) { return n.toFixed(2); }
+  function arcPath(v1, v2, r) {
+    v1 = clamp(v1); v2 = clamp(v2);
+    var p1 = pt(v1, r), p2 = pt(v2, r);
+    return "M" + f(p1[0]) + " " + f(p1[1]) + " A" + r + " " + r + " 0 0 1 " + f(p2[0]) + " " + f(p2[1]);
   }
+  function bandPath(v1, v2, rOut, rIn) {
+    v1 = clamp(v1); v2 = clamp(v2);
+    if (v2 - v1 < 0.01) return "";
+    var a = pt(v1, rOut), b = pt(v2, rOut), c = pt(v2, rIn), d = pt(v1, rIn);
+    return "M" + f(a[0]) + " " + f(a[1]) + " A" + rOut + " " + rOut + " 0 0 1 " + f(b[0]) + " " + f(b[1]) +
+      " L" + f(c[0]) + " " + f(c[1]) + " A" + rIn + " " + rIn + " 0 0 0 " + f(d[0]) + " " + f(d[1]) + " Z";
+  }
+  function bandLabel(v, text) {
+    var p = pt(v, R + W / 2 + 13);
+    return '<text x="' + f(p[0]) + '" y="' + f(p[1] + 6) + '" text-anchor="middle" font-family="Fredoka,sans-serif" font-weight="700" font-size="17" fill="#ffffff" stroke="#1b1035" stroke-width="3" paint-order="stroke">' + text + "</text>";
+  }
+  function needle(v, color, cls) {
+    return '<g class="' + (cls || "needle") + '" style="transform:rotate(' + f(v) + 'deg)"><line x1="' + CX + '" y1="' + CY + '" x2="' + (CX - R - 14) + '" y2="' + CY + '" stroke="' + color + '" stroke-width="6" stroke-linecap="round"/></g>';
+  }
+
+  // opts: {mode: 'plain'|'target'|'reveal', value, target, guesses:[{id,name,value}]}
   function dialSvg(opts) {
-    // opts: {value, target, guesses:[{name,value,id}], reveal}
-    var cx = 200, cy = 190, R = 160, W = 46;
-    var cols = ["#ff4f8b", "#ff6f7a", "#ff8f63", "#ffb04f", "#ffd23f", "#e3dc4a", "#b8e356", "#86e36a", "#55e08a", "#3ddc97"];
-    var s = '<svg viewBox="0 0 400 215" role="img" aria-label="Wavelength dial from 1 to 10">';
+    var s = '<svg viewBox="0 0 400 250" role="img" aria-label="Dial">';
     s += '<defs><linearGradient id="dg" x1="0" x2="1"><stop offset="0" stop-color="#ff4f8b"/><stop offset=".5" stop-color="#ffd23f"/><stop offset="1" stop-color="#3ddc97"/></linearGradient></defs>';
-    for (var i = 1; i <= 10; i++) {
-      var a1 = i - 0.5, a2 = i + 0.5;
-      if (i === 1) a1 = 0.55; if (i === 10) a2 = 10.45;
-      s += '<path d="' + arcPath(a1, a2, R, cx, cy) + '" stroke="' + cols[i - 1] + '" stroke-width="' + W + '" fill="none" opacity="' + (opts.reveal || opts.value == null || opts.value === i ? "1" : "0.55") + '"/>';
-      var lp = pt(i, R, cx, cy);
-      s += '<text x="' + lp[0].toFixed(1) + '" y="' + (lp[1] + 6).toFixed(1) + '" text-anchor="middle" font-family="Fredoka,sans-serif" font-weight="700" font-size="20" fill="#1b1035">' + i + "</text>";
+    s += '<path d="' + arcPath(0, 180, R) + '" stroke="url(#dg)" stroke-width="' + W + '" fill="none"/>';
+    s += '<path d="' + arcPath(0, 180, R - W / 2) + '" stroke="rgba(27,16,53,.35)" stroke-width="2" fill="none"/>';
+    // tick marks every 15 degrees
+    for (var t = 15; t < 180; t += 15) {
+      var a = pt(t, R + W / 2 - 2), b = pt(t, R + W / 2 - 9);
+      s += '<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="rgba(27,16,53,.45)" stroke-width="2"/>';
     }
-    if (opts.reveal && opts.target != null) {
-      // scoring bands around target
-      var t = opts.target;
-      var lo = Math.max(0.55, t - 0.5), hi = Math.min(10.45, t + 0.5);
-      s += '<path d="' + arcPath(lo, hi, R + W / 2 + 8, cx, cy) + '" stroke="#fff" stroke-width="6" fill="none" stroke-linecap="round"/>';
+    var showTarget = (opts.mode === "target" || opts.mode === "reveal") && opts.target != null;
+    if (showTarget) {
+      var tg = Number(opts.target), ro = R + W / 2, ri = R - W / 2;
+      var bands = [
+        [tg - 2.5 * BAND, tg - 1.5 * BAND, "#f6a04d", "2"],
+        [tg + 1.5 * BAND, tg + 2.5 * BAND, "#f6a04d", "2"],
+        [tg - 1.5 * BAND, tg - 0.5 * BAND, "#ffd98a", "3"],
+        [tg + 0.5 * BAND, tg + 1.5 * BAND, "#ffd98a", "3"],
+        [tg - 0.5 * BAND, tg + 0.5 * BAND, "#4cc9f0", "4"]
+      ];
+      bands.forEach(function (b) {
+        if (clamp(b[1]) - clamp(b[0]) < 0.01) return;
+        s += '<path class="band" d="' + arcPath(b[0], b[1], R) + '" stroke="' + b[2] + '" stroke-width="' + W + '" fill="none"/>';
+      });
+      [tg - 2.5 * BAND, tg - 1.5 * BAND, tg - 0.5 * BAND, tg + 0.5 * BAND, tg + 1.5 * BAND, tg + 2.5 * BAND].forEach(function (v) {
+        if (v <= 0 || v >= 180) return;
+        var o = pt(v, R + W / 2), i2 = pt(v, R - W / 2);
+        s += '<line x1="' + f(o[0]) + '" y1="' + f(o[1]) + '" x2="' + f(i2[0]) + '" y2="' + f(i2[1]) + '" stroke="#1b1035" stroke-width="2"/>';
+      });
+      s += '<path d="' + arcPath(tg - 2.5 * BAND, tg + 2.5 * BAND, R + W / 2) + '" stroke="#1b1035" stroke-width="2" fill="none"/>';
+      s += '<path d="' + arcPath(tg - 2.5 * BAND, tg + 2.5 * BAND, R - W / 2) + '" stroke="#1b1035" stroke-width="2" fill="none"/>';
+      bands.forEach(function (b) {
+        var mid = (clamp(b[0]) + clamp(b[1])) / 2;
+        if (clamp(b[1]) - clamp(b[0]) > 2) s += bandLabel(mid, b[3]);
+      });
+      s += '<g class="needle target-needle" style="transform:rotate(' + f(tg) + 'deg)"><line x1="' + CX + '" y1="' + CY + '" x2="' + (CX - R - W / 2 - 6) + '" y2="' + CY + '" stroke="#1b1035" stroke-width="9" stroke-linecap="round"/><line x1="' + CX + '" y1="' + CY + '" x2="' + (CX - R - W / 2 - 6) + '" y2="' + CY + '" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/></g>';
     }
-    // needle
-    var nv = opts.reveal && opts.target != null ? opts.target : opts.value;
-    if (nv != null) {
-      var ang = ((nv - 1) / 9) * 180; // rotate from pointing left
-      s += '<g class="needle" style="transform:rotate(' + ang.toFixed(2) + 'deg)"><line x1="' + cx + '" y1="' + cy + '" x2="' + (cx - R + W / 2 + 4) + '" y2="' + cy + '" stroke="#fff" stroke-width="7" stroke-linecap="round"/><line x1="' + cx + '" y1="' + cy + '" x2="' + (cx - R + W / 2 + 4) + '" y2="' + cy + '" stroke="#1b1035" stroke-width="2.5" stroke-linecap="round"/></g>';
+    if (opts.mode !== "reveal" && opts.value != null) {
+      s += needle(opts.value, opts.mode === "target" ? "#1b1035" : "#ffffff", "needle live");
     }
-    s += '<circle cx="' + cx + '" cy="' + cy + '" r="16" fill="#fff"/><circle cx="' + cx + '" cy="' + cy + '" r="8" fill="#1b1035"/>';
-    if (opts.reveal && opts.guesses) {
-      var groups = {};
-      opts.guesses.forEach(function (g) { if (g.value != null) (groups[g.value] = groups[g.value] || []).push(g); });
-      Object.keys(groups).forEach(function (v) {
-        groups[v].forEach(function (g, idx) {
-          var p = pt(Number(v), R + W / 2 + 26 + idx * 30, cx, cy);
-          s += '<g class="pin" style="animation-delay:' + (0.3 + idx * 0.1) + 's"><circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="14" fill="' + colorFor(g.id) + '" stroke="#1b1035" stroke-width="2.5"/>' +
-            '<text x="' + p[0].toFixed(1) + '" y="' + (p[1] + 5).toFixed(1) + '" text-anchor="middle" font-family="Fredoka,sans-serif" font-weight="700" font-size="15" fill="#1b1035">' + initial(g.name) + "</text></g>";
+    if (opts.mode === "reveal" && opts.guesses) {
+      opts.guesses.forEach(function (g) {
+        if (g.value == null) return;
+        var e = pt(Number(g.value), R + W / 2);
+        var o = pt(Number(g.value), R - W / 2);
+        s += '<line class="pin" x1="' + f(o[0]) + '" y1="' + f(o[1]) + '" x2="' + f(e[0]) + '" y2="' + f(e[1]) + '" stroke="' + colorFor(g.id) + '" stroke-width="4" stroke-linecap="round"/>';
+      });
+      var groups = [];
+      opts.guesses.forEach(function (g) {
+        if (g.value == null) return;
+        var grp = null;
+        for (var i = 0; i < groups.length; i++) if (Math.abs(groups[i].v - Number(g.value)) < 7) { grp = groups[i]; break; }
+        if (!grp) { grp = { v: Number(g.value), items: [] }; groups.push(grp); }
+        grp.items.push(g);
+      });
+      groups.forEach(function (grp) {
+        grp.items.forEach(function (g, idx) {
+          var p = pt(Number(g.value), R + W / 2 + 36 + idx * 27);
+          s += '<g class="pin"><circle cx="' + f(p[0]) + '" cy="' + f(p[1]) + '" r="12.5" fill="' + colorFor(g.id) + '" stroke="#1b1035" stroke-width="2.5"/>' +
+            '<text x="' + f(p[0]) + '" y="' + f(p[1] + 5) + '" text-anchor="middle" font-family="Fredoka,sans-serif" font-weight="700" font-size="14" fill="#1b1035">' + initial(g.name) + "</text></g>";
         });
       });
     }
+    s += '<circle cx="' + CX + '" cy="' + CY + '" r="17" fill="#fff"/><circle cx="' + CX + '" cy="' + CY + '" r="8" fill="#1b1035"/>';
     s += "</svg>";
     return s;
   }
 
-  function dialBlock(value, interactive) {
-    var rd = state.round;
-    var h = '<div class="dial" id="dial">' + dialSvg({ value: value }) + "</div>";
-    h += '<div class="ends"><div class="end l"><b>1</b>' + esc(rd.left) + '</div><div class="end r"><b>10</b>' + esc(rd.right) + "</div></div>";
+  function spectrumCard(rd) {
+    return '<div class="spectrum"><div class="sp l">' + esc(rd.left) + '</div><div class="sp mid">↔</div><div class="sp r">' + esc(rd.right) + "</div></div>";
+  }
+
+  function dialBlock(rd, mode, value, interactive) {
+    var h = '<div class="dial' + (interactive ? " interactive" : "") + '" id="dial" data-mode="' + mode + '">' + dialSvg({ mode: mode, value: value, target: rd.target, guesses: rd.guesses }) + "</div>";
+    h += '<div class="ends"><div class="end l">' + esc(rd.left) + '</div><div class="end r">' + esc(rd.right) + "</div></div>";
     if (interactive) {
-      h += '<input class="slider" id="slider" type="range" min="1" max="10" step="1" value="' + (value || 5) + '" aria-label="Pick 1 to 10">';
-      h += '<div class="nums">';
-      for (var i = 1; i <= 10; i++) {
-        var c = ["#ff4f8b", "#ff6f7a", "#ff8f63", "#ffb04f", "#ffd23f", "#e3dc4a", "#b8e356", "#86e36a", "#55e08a", "#3ddc97"][i - 1];
-        h += '<button type="button" data-pick="' + i + '" class="' + (value === i ? "sel" : "") + '" style="background:' + c + '">' + i + "</button>";
-      }
-      h += "</div>";
+      h += '<div class="tune" role="group" aria-label="Fine-tune the dial">' +
+        '<button type="button" data-nudge="-5" aria-label="Move left 5">◀◀</button>' +
+        '<button type="button" data-nudge="-1" aria-label="Move left 1">◀</button>' +
+        '<span class="tune-hint">Drag the dial</span>' +
+        '<button type="button" data-nudge="1" aria-label="Move right 1">▶</button>' +
+        '<button type="button" data-nudge="5" aria-label="Move right 5">▶▶</button>' +
+        "</div>";
     }
     return h;
+  }
+
+  function ensurePick(key) {
+    if (pickKey !== key) { pickKey = key; pick = 90; }
+  }
+
+  function updateLiveNeedle() {
+    var g = document.querySelector("#dial .needle.live");
+    if (g) g.style.transform = "rotate(" + pick.toFixed(2) + "deg)";
+  }
+
+  function valueFromPointer(e) {
+    var svg = document.querySelector("#dial svg");
+    if (!svg) return pick;
+    var rect = svg.getBoundingClientRect();
+    var x = ((e.clientX - rect.left) / rect.width) * 400;
+    var y = ((e.clientY - rect.top) / rect.height) * 250;
+    var dx = x - CX, dy = CY - y;
+    if (dy < 0) return dx < 0 ? 0 : 180; // below the baseline: snap to nearest end
+    var deg = Math.atan2(dy, dx) * 180 / Math.PI; // 180 = left, 0 = right
+    return round1(clamp(180 - deg));
   }
 
   // ---------- render ----------
@@ -220,10 +287,25 @@
     }
   }
 
+  var HOWTO = [
+    "Each round one player is the clue-giver. The role rotates in join order.",
+    "A spectrum card shows two opposite ends. Only the clue-giver sees where the hidden target sits on the dial.",
+    "The clue-giver says or types a short clue that fits that spot on the spectrum.",
+    "Everyone else secretly sets their own dial on their phone and locks it in.",
+    "Reveal: bullseye = 4 points, the bands next to it = 3, the outer bands = 2. The clue-giver scores the average of the guesses, rounded.",
+    "Play until everyone has given clues the chosen number of times (1×, 2× or 3×). Highest score wins!"
+  ];
+  function howTo() {
+    var h = '<div class="card"><b style="font-family:Fredoka,sans-serif;font-size:18px">How to play</b><ol class="howto">';
+    HOWTO.forEach(function (t) { h += "<li>" + esc(t) + "</li>"; });
+    h += "</ol></div>";
+    return h;
+  }
+
   function renderHome() {
     var joinFromQr = homeTab === "join" && urlRoom && draft.code === urlRoom;
     var h = '<div class="logo">🌈 <span>Wavelength Party</span></div>';
-    h += '<p class="tag">Rate it 1–10. Guess your friends. Argue about it.</p>';
+    h += '<p class="tag">One clue. Everyone guesses. Closest dial wins.</p>';
     h += '<div class="tabs"><button type="button" data-tab="host" class="' + (homeTab === "host" ? "on" : "") + '">Host a Room</button><button type="button" data-tab="join" class="' + (homeTab === "join" ? "on" : "") + '">Join a Room</button></div>';
     h += '<form class="card" id="home-form" autocomplete="off">';
     if (homeTab === "join") {
@@ -234,8 +316,8 @@
     h += '<button class="btn primary" type="submit"' + (busy ? " disabled" : "") + ">" + (homeTab === "host" ? "Create Room 🎉" : "Join Room 🚀") + "</button>";
     if (homeError) h += '<div class="err">' + esc(homeError) + "</div>";
     h += "</form>";
-    h += '<div class="card"><b style="font-family:Fredoka,sans-serif;font-size:18px">How to play</b><ol style="margin:8px 0 0;padding-left:20px;font-weight:700;color:var(--muted);line-height:1.5"><li>Scan the QR code to join (2–10 players).</li><li>Everyone secretly rates the prompt from 1 to 10.</li><li>Guess where the spotlight player put it — or where the AI placed its clue.</li><li>Closer guesses score more: exact +4, ±1 +3, ±2 +2, ±3 +1.</li></ol></div>';
-    h += '<div class="footer">Made for parties · 2–10 players</div>';
+    h += howTo();
+    h += '<div class="footer">Made for parties · 3–10 players · every player for themselves</div>';
     return h;
   }
 
@@ -262,158 +344,114 @@
   function renderLobby() {
     var leader = state.me.isLeader;
     var url = joinUrl(state.code);
-    var h = '<div class="card"><div class="roomhead"><div><div class="pill">Room code</div><div class="roomcode" id="room-code">' + esc(state.code) + '</div></div><div class="pill">' + state.players.length + " / 10 players</div></div>";
+    var n = state.players.length;
+    var h = '<div class="card"><div class="roomhead"><div><div class="pill">Room code</div><div class="roomcode" id="room-code">' + esc(state.code) + '</div></div><div class="pill">' + n + " / 10 players</div></div>";
     h += '<div class="qrwrap"><div id="qr" data-url="' + esc(url) + '"></div><div class="hint">Scan to join · ' + esc(url.replace(/^https:\/\//, "")) + "</div>";
     h += '<div class="row" style="width:100%"><button type="button" class="btn ghost small" data-act="copy">Copy Link</button><button type="button" class="btn ghost small" data-act="copycode">Copy Code</button></div></div></div>';
-    h += '<div class="card"><div class="roomhead" style="margin:0"><h2>Players</h2><span class="pill">👑 = Room Leader</span></div>' + playerList(false) + "</div>";
+    h += '<div class="card"><div class="roomhead" style="margin:0"><h2>Players</h2><span class="pill">👑 = Room Leader</span></div>' + playerList(false) + '<p class="hint">Clues rotate in this join order.</p></div>';
 
-    var mode = MODES.filter(function (m) { return m.id === state.mode; })[0] || MODES[0];
-    h += '<div class="card"><h2>Game mode</h2>';
-    if (leader) {
-      h += '<div class="modes" style="margin-top:10px">';
-      MODES.forEach(function (m) {
-        h += '<button type="button" class="mode ' + (state.mode === m.id ? "on" : "") + '" data-mode="' + m.id + '"><span class="ic">' + m.ic + "</span><span><b>" + esc(m.name) + "</b><small>" + esc(m.desc) + "</small></span></button>";
-      });
-      h += '</div><label class="lbl">Rounds</label><div class="seg">';
-      ROUNDS.forEach(function (r) { h += '<button type="button" class="' + (state.roundsTotal === r.n ? "on" : "") + '" data-rounds="' + r.n + '">' + r.l + "</button>"; });
-      h += "</div>";
-    } else {
-      h += '<div class="mode on" style="margin-top:10px"><span class="ic">' + mode.ic + "</span><span><b>" + esc(mode.name) + "</b><small>" + esc(mode.desc) + "</small></span></div>";
-      h += '<p class="hint">' + (state.roundsTotal ? state.roundsTotal + " rounds" : "Unlimited rounds") + " · Room Leader picks the mode</p>";
-    }
+    h += '<div class="card"><h2>Game length</h2><p class="hint" style="text-align:left;margin-top:4px">How many times each player gives a clue</p>';
+    h += '<div class="seg" style="margin-top:8px">';
+    [1, 2, 3].forEach(function (k) {
+      h += '<button type="button" class="' + (state.rotations === k ? "on" : "") + '"' + (leader ? ' data-rot="' + k + '"' : " disabled") + ">" + k + "× each<br><small>" + (n * k) + " rounds</small></button>";
+    });
+    h += "</div>";
+    if (!leader) h += '<p class="hint">Room Leader picks the length</p>';
     h += "</div>";
     if (leader) {
-      var enough = state.players.length >= 2;
+      var enough = n >= 3;
       h += '<button type="button" class="btn primary" data-act="start"' + (enough && !busy ? "" : " disabled") + ">Start Game ▶</button>";
-      if (!enough) h += '<p class="hint">Waiting for at least one more player…</p>';
+      if (!enough) h += '<p class="hint">Waiting for at least 3 players…</p>';
     } else {
       h += '<div class="card" style="text-align:center;font-weight:900">Waiting for the Room Leader to start…</div>';
     }
+    h += howTo();
     return h;
-  }
-
-  function leaderControls(kind) {
-    if (!state.me.isLeader) return "";
-    var h = "";
-    if (kind === "rating") h += '<button type="button" class="btn ghost" data-act="reveal">Reveal Early → start guessing</button>';
-    if (kind === "guessing") h += '<button type="button" class="btn ghost" data-act="reveal">Reveal Early</button>';
-    if (kind === "reveal") {
-      var last = state.roundsTotal && state.roundNo >= state.roundsTotal;
-      h += '<button type="button" class="btn primary" data-act="next">' + (last ? "See Final Scores 🏆" : "Next Round ▶") + "</button>";
-    }
-    if (!state.roundsTotal && kind === "reveal") h += '<button type="button" class="btn pink" data-act="end">End Game & Show Scores</button>';
-    return h;
-  }
-
-  function ensurePick(key, fallback) {
-    if (pickKey !== key) { pickKey = key; pick = fallback || null; }
-    if (pick == null) pick = fallback || 5;
   }
 
   function renderPlay() {
     var rd = state.round;
     if (!rd) return '<div class="card">Loading round…</div>';
-    var h = '<div class="topbar"><span class="kind ' + rd.kind + '">' + kindLabel(rd.kind) + '</span><span class="pill">' + esc(roundLabel()) + '</span><span class="pill">⭐ ' + state.me.score + " pts</span></div>";
-    if (state.phase === "rating") h += renderRating(rd);
+    var h = '<div class="topbar"><span class="pill">' + esc("Round " + state.roundNo + " / " + state.roundsTotal) + '</span><span class="pill">Rotation ' + state.rotationNo + " / " + state.rotations + '</span><span class="pill">⭐ ' + state.me.score + " pts</span></div>";
+    if (state.phase === "clue") h += renderClue(rd);
     else if (state.phase === "guessing") h += renderGuessing(rd);
     else h += renderReveal(rd);
     return h;
   }
 
-  function promptHead(rd) {
-    if (rd.kind === "country") return '<div class="prompt">Rate this country</div><div class="subject" id="subject">' + esc(rd.subject) + '</div><p class="hint" style="margin-top:0">1 = Evil · 10 = Good</p>';
-    if (rd.kind === "friend") return '<div class="prompt">Where does this land?</div><div class="subject" id="subject">' + esc(rd.subject) + "</div>";
-    return '<div class="prompt">Where did the AI put this?</div><div class="clue" id="subject">' + esc(rd.clue || rd.subject) + "</div>";
+  function giverName(rd) { return rd.giver ? rd.giver.name : "?"; }
+
+  function renderClue(rd) {
+    var h = "";
+    if (rd.isGiver) {
+      if (clueKey !== rd.id) { clueKey = rd.id; clueDraft = ""; }
+      h += '<div class="spotlight"><div class="pill">🎙️ You are the clue-giver</div><div class="who">Give a clue for the target</div></div>';
+      h += '<div class="card">' + spectrumCard(rd);
+      h += dialBlock(rd, "target", null, false);
+      h += '<p class="hint">Only you can see the target. Give a one-word or short clue that fits exactly where the 4 sits.</p>';
+      h += '<form id="clue-form" autocomplete="off"><label class="lbl" for="inp-clue">Your clue</label><input class="txt" id="inp-clue" maxlength="40" placeholder="e.g. pineapple pizza" value="' + esc(clueDraft) + '">';
+      h += '<button class="btn primary" type="submit"' + (busy ? " disabled" : "") + ">Send Clue 📣</button></form></div>";
+    } else {
+      h += '<div class="spotlight"><div class="pill">🎙️ Clue-giver</div><div class="who">' + esc(giverName(rd)) + " is thinking of a clue…</div></div>";
+      h += '<div class="card">' + spectrumCard(rd) + dialBlock(rd, "plain", null, false);
+      h += '<p class="hint">The target is hidden. Wait for ' + esc(giverName(rd)) + "'s clue.</p></div>";
+    }
+    return h;
   }
 
-  function renderRating(rd) {
-    var h = '<div class="card">' + promptHead(rd) + '<p class="hint">🤫 Secret rating — nobody sees it until the reveal.</p>';
-    if (rd.myRating != null) {
-      h += dialBlock(rd.myRating, false);
-      h += '<div class="locked">✅ Locked in: ' + rd.myRating + ". Waiting for others…</div>";
-    } else {
-      ensurePick(rd.id + ":rating", 5);
-      h += dialBlock(pick, true);
-      h += '<button type="button" class="btn primary" data-act="submit">Lock in ' + pick + " 🔒</button>";
-    }
-    h += "</div>";
-    h += waitingCard();
-    h += leaderControls("rating");
+  function lockedCard(rd) {
+    var locked = rd.lockedIds || [];
+    var h = '<div class="card" style="text-align:center"><b id="locked-count">' + rd.locked + " / " + rd.needed + " locked in</b>";
+    h += '<div class="lockrow">';
+    state.players.forEach(function (p) {
+      if (rd.giver && p.id === rd.giver.id) return;
+      var isL = locked.indexOf(p.id) >= 0;
+      h += '<span class="lockchip ' + (isL ? "done" : "") + '">' + (isL ? "🔒 " : "⏳ ") + esc(p.name) + "</span>";
+    });
+    h += "</div></div>";
     return h;
   }
 
   function renderGuessing(rd) {
-    var h = "";
-    var isFeatured = rd.kind !== "ai" && rd.featured && rd.featured.id === state.me.id;
-    if (rd.kind !== "ai") {
-      h += '<div class="spotlight"><div class="pill">🔦 Spotlight</div><div class="who">' + (isFeatured ? "You're in the spotlight!" : "Where did " + esc(rd.featured ? rd.featured.name : "?") + " rate it?") + "</div>";
-      h += '<div style="font-weight:900;margin-top:4px">' + esc(rd.kind === "country" ? rd.subject + " · 1 Evil ↔ 10 Good" : rd.subject + " · 1 " + rd.left + " ↔ 10 " + rd.right) + "</div></div>";
-    }
-    h += '<div class="card">' + (rd.kind === "ai" ? promptHead(rd) : "");
-    if (isFeatured) {
-      h += dialBlock(rd.myRating, false);
-      h += '<div class="locked">You rated this ' + (rd.myRating != null ? rd.myRating : "—") + ". Everyone else is guessing your rating… 😏</div>";
+    var h = '<div class="cluebox"><small>Clue from ' + esc(giverName(rd)) + (rd.isGiver ? " (you)" : "") + '</small><div class="clue" id="clue-text">' + esc(rd.clue || "") + "</div></div>";
+    if (rd.isGiver) {
+      h += '<div class="card">' + spectrumCard(rd) + dialBlock(rd, "target", null, false);
+      h += '<div class="locked">You gave the clue. Watch everyone lock in their dials… 😏</div></div>';
     } else if (rd.myGuess != null) {
-      h += dialBlock(rd.myGuess, false);
-      h += '<div class="locked">✅ Guess locked: ' + rd.myGuess + ". Waiting for others…</div>";
+      h += '<div class="card">' + spectrumCard(rd) + dialBlock(rd, "plain", Number(rd.myGuess), false);
+      h += '<div class="locked">✅ Dial locked in. Waiting for the others…</div></div>';
     } else {
-      ensurePick(rd.id + ":guess", 5);
-      if (rd.kind !== "ai") h += "";
-      h += dialBlock(pick, true);
-      h += '<button type="button" class="btn pink" data-act="submit">Lock guess ' + pick + " 🎯</button>";
+      ensurePick(rd.id + ":guess");
+      h += '<div class="card">' + spectrumCard(rd) + dialBlock(rd, "plain", pick, true);
+      h += '<p class="hint">Where does the clue land? Drag the needle or use the arrows.</p>';
+      h += '<button type="button" class="btn pink" data-act="lock"' + (busy ? " disabled" : "") + ">Lock In 🔒</button></div>";
     }
-    h += "</div>";
-    h += waitingCard();
-    h += leaderControls("guessing");
-    return h;
-  }
-
-  function waitingCard() {
-    var rd = state.round;
-    var w = rd.waitingOn || [];
-    var h = '<div class="card" style="text-align:center"><b>' + rd.answered + " / " + rd.needed + " locked in</b>";
-    if (w.length) h += '<p class="hint">Waiting on: ' + w.map(esc).join(", ") + "</p>";
-    h += "</div>";
+    h += lockedCard(rd);
+    if (state.me.isLeader) h += '<button type="button" class="btn ghost" data-act="reveal">Reveal Now (skip missing players)</button>';
     return h;
   }
 
   function renderReveal(rd) {
-    var h = '<div class="card">';
-    if (rd.kind === "ai") h += '<div class="prompt">The AI clue</div><div class="clue" id="subject">' + esc(rd.clue || rd.subject) + "</div>";
-    else h += '<div class="prompt">' + esc(rd.featured ? rd.featured.name : "?") + " rated</div><div class=\"subject\" id=\"subject\">" + esc(rd.subject) + "</div>";
-    h += '<div class="dial">' + dialSvg({ reveal: true, target: rd.target, guesses: rd.guesses || [] }) + "</div>";
-    h += '<div class="ends"><div class="end l"><b>1</b>' + esc(rd.left) + '</div><div class="end r"><b>10</b>' + esc(rd.right) + "</div></div>";
-    if (rd.target != null) {
-      h += '<div class="reveal-target" style="margin-top:8px">' + (rd.kind === "ai" ? "AI target" : esc(rd.featured ? rd.featured.name : "") + "'s rating") + "<b id=\"target\">" + rd.target + "</b></div>";
-    } else {
-      h += '<div class="reveal-target" style="margin-top:8px">' + esc(rd.featured ? rd.featured.name : "The spotlight player") + " didn't lock a rating — no points this round.</div>";
-    }
-    if (rd.kind === "ai" && rd.rationale) h += '<div class="why"><small>🤖 AI says</small>' + esc(rd.rationale) + "</div>";
-    h += "</div>";
-
+    var h = '<div class="cluebox"><small>Clue from ' + esc(giverName(rd)) + '</small><div class="clue" id="clue-text">' + esc(rd.clue || "") + "</div></div>";
+    h += '<div class="card">' + spectrumCard(rd) + dialBlock(rd, "reveal", null, false) + "</div>";
     h += '<div class="card"><h2>Guesses</h2><ul class="list">';
     (rd.guesses || []).forEach(function (g) {
-      h += "<li>" + avatar(g) + "<span>" + esc(g.name) + (g.id === state.me.id ? " (you)" : "") + "</span><span class=\"v\">" + (g.value != null ? g.value : "—") + '</span><span class="pts ' + (g.points ? "" : "zero") + '">+' + (g.points || 0) + "</span></li>";
+      h += "<li>" + avatar(g) + "<span>" + esc(g.name) + (g.id === state.me.id ? " (you)" : "") + "</span>" + (g.locked ? "" : '<span class="miss">no guess</span>') + '<span class="' + ptsClass(g.points) + '">+' + (g.points || 0) + "</span></li>";
     });
-    h += '</ul><div class="legend"><span>Exact +4</span><span>±1 +3</span><span>±2 +2</span><span>±3 +1</span></div></div>';
-
-    if (rd.kind !== "ai") {
-      h += '<div class="card"><h2>How everyone rated it</h2><ul class="list">';
-      (rd.ratings || []).forEach(function (g) {
-        var feat = rd.featured && g.id === rd.featured.id;
-        h += "<li>" + avatar(g) + "<span>" + (feat ? "🔦 " : "") + esc(g.name) + (g.id === state.me.id ? " (you)" : "") + "</span><span class=\"v\">" + (g.value != null ? g.value : "—") + "</span></li>";
-      });
-      h += "</ul></div>";
+    if (rd.giver) {
+      h += "<li>" + avatar(rd.giver) + "<span>🎙️ " + esc(rd.giver.name) + (rd.isGiver ? " (you)" : "") + '</span><span class="miss">clue-giver · avg</span><span class="' + ptsClass(rd.cluePoints) + '">+' + (rd.cluePoints || 0) + "</span></li>";
     }
+    h += '</ul><div class="legend"><span class="lg4">4 bullseye</span><span class="lg3">3 next to it</span><span class="lg2">2 outer</span><span>0 miss</span></div></div>';
     h += '<div class="card"><h2>Scores</h2>' + leaderboard(false) + "</div>";
-    h += leaderControls("reveal");
-    if (!state.me.isLeader) h += '<p class="hint">Waiting for the Room Leader to continue…</p>';
+    var last = state.roundNo >= state.roundsTotal;
+    if (state.me.isLeader) h += '<button type="button" class="btn primary" data-act="next">' + (last ? "See Final Scores 🏆" : "Next Round ▶") + "</button>";
+    else h += '<p class="hint">Waiting for the Room Leader to continue…</p>';
     return h;
   }
 
   function leaderboard(final) {
     var ps = state.players.slice().sort(function (a, b) { return b.score - a.score; });
-    var h = '<ol class="lb">';
+    var h = '<ol class="lb" id="' + (final ? "final-lb" : "lb") + '">';
     var rank = 0, prev = null;
     ps.forEach(function (p, i) {
       if (p.score !== prev) { rank = i + 1; prev = p.score; }
@@ -427,7 +465,7 @@
   function renderFinished() {
     var h = '<div class="logo">🏆 <span>Final Scores</span></div>';
     h += '<div class="card" id="leaderboard">' + leaderboard(true) + "</div>";
-    if (state.me.isLeader) h += '<button type="button" class="btn primary" data-act="again">Play Again (Keep Room)</button>';
+    if (state.me.isLeader) h += '<button type="button" class="btn primary" data-act="again">Rematch (Keep Room) 🔁</button>';
     else h += '<p class="hint">Room Leader can start a rematch with the same room.</p>';
     return h;
   }
@@ -473,10 +511,44 @@
     var t = e.target;
     if (t.id === "inp-name") draft.name = t.value;
     if (t.id === "inp-code") { t.value = t.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4); draft.code = t.value; }
-    if (t.id === "slider") { pick = Number(t.value); lastSig = ""; render(); }
+    if (t.id === "inp-clue") clueDraft = t.value;
   });
 
+  function canDrag(e) {
+    var d = e.target.closest && e.target.closest("#dial.interactive");
+    return !!d && state && state.phase === "guessing" && state.round && !state.round.isGiver && state.round.myGuess == null;
+  }
+  app.addEventListener("pointerdown", function (e) {
+    if (!canDrag(e)) return;
+    dragging = true;
+    try { e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId); } catch (err) {}
+    pick = valueFromPointer(e);
+    updateLiveNeedle();
+    e.preventDefault();
+  });
+  app.addEventListener("pointermove", function (e) {
+    if (!dragging) return;
+    pick = valueFromPointer(e);
+    updateLiveNeedle();
+    e.preventDefault();
+  });
+  function endDrag() {
+    if (!dragging) return;
+    dragging = false;
+    if (renderPending) { renderPending = false; render(); }
+  }
+  app.addEventListener("pointerup", endDrag);
+  app.addEventListener("pointercancel", endDrag);
+  window.addEventListener("pointerup", endDrag);
+
   document.addEventListener("submit", function (e) {
+    if (e.target.id === "clue-form") {
+      e.preventDefault();
+      var c = (clueDraft || "").trim();
+      if (!c) { toast("Type a clue first"); return; }
+      act("spectrum_clue", { p_clue: c, p_round: state.roundNo });
+      return;
+    }
     if (e.target.id !== "home-form") return;
     e.preventDefault();
     if (busy) return;
@@ -508,25 +580,20 @@
     var b = e.target.closest("button");
     if (!b) return;
     if (b.dataset.tab) { homeTab = b.dataset.tab; homeError = ""; render(); if (homeTab === "join" && urlRoom) setTimeout(function () { var n = document.getElementById("inp-name"); if (n) n.focus(); }, 0); return; }
-    if (b.dataset.pick) { pick = Number(b.dataset.pick); lastSig = ""; render(); return; }
+    if (b.dataset.nudge) { pick = round1(clamp(pick + Number(b.dataset.nudge))); updateLiveNeedle(); return; }
+    if (b.dataset.rot && state && state.me.isLeader) { act("spectrum_set_options", { p_rotations: Number(b.dataset.rot), p_version: state.version }); return; }
     var a = b.dataset.act;
-    if (!a) {
-      if (b.dataset.mode && state && state.me.isLeader) act("spectrum_set_options", { p_mode: b.dataset.mode, p_rounds: state.roundsTotal });
-      if (b.dataset.rounds && state && state.me.isLeader) act("spectrum_set_options", { p_mode: state.mode, p_rounds: Number(b.dataset.rounds) });
-      return;
-    }
+    if (!a) return;
     if (a === "copy") copy(joinUrl(state.code), "Link copied!");
     else if (a === "copycode") copy(state.code, "Code copied!");
-    else if (a === "start") act("spectrum_start");
-    else if (a === "submit") act("spectrum_submit", { p_value: pick });
-    else if (a === "reveal") act("spectrum_reveal");
-    else if (a === "next") act("spectrum_next");
-    else if (a === "end") act("spectrum_end");
-    else if (a === "again") act("spectrum_play_again");
+    else if (a === "start") act("spectrum_start", { p_version: state.version });
+    else if (a === "lock") act("spectrum_guess", { p_value: pick, p_round: state.roundNo });
+    else if (a === "reveal") act("spectrum_reveal", { p_version: state.version });
+    else if (a === "next") act("spectrum_next", { p_version: state.version });
+    else if (a === "again") act("spectrum_play_again", { p_version: state.version });
     else if (a === "leave") { saveSession(null); state = null; view = "home"; urlRoom = ""; draft.code = ""; history.replaceState(null, "", location.pathname); lastSig = ""; render(); }
   });
 
-  // QR join: focus name
   render();
   if (view === "home" && homeTab === "join" && urlRoom) { var n = document.getElementById("inp-name"); if (n) n.focus(); }
   if (session) {
