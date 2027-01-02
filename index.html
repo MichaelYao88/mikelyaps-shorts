@@ -64,6 +64,7 @@
   .game.wave{--accent:var(--cyan);--glow:rgba(63,216,255,.42)}
   .game.spy{--accent:var(--gold);--glow:rgba(255,210,63,.36)}
   .game.hem{--accent:#ff7b54;--glow:rgba(255,123,84,.42)}
+  .game.dm{--accent:var(--green);--glow:rgba(61,220,151,.42)}
   .icon{
     width:64px;height:64px;border-radius:20px;display:grid;place-items:center;font-size:34px;line-height:1;
     background:rgba(255,255,255,.07);border:1px solid var(--line);
@@ -87,6 +88,7 @@
   .game.wave .cta{background:linear-gradient(180deg,#a6efff,var(--cyan));color:#00232e}
   .game.spy .cta{background:linear-gradient(180deg,#ffe27a,var(--gold));color:#2a1d00}
   .game.hem .cta{background:linear-gradient(180deg,#ffb86b,#ff6b4a);color:#230e04}
+  .game.dm .cta{background:linear-gradient(180deg,#8ff5c6,var(--green));color:#042417}
   .game:hover .cta{filter:brightness(1.05)}
   .game:active .cta{transform:scale(.98)}
   .cta .arrow{transition:transform .16s ease}
@@ -118,9 +120,9 @@
 <body>
 <main class="wrap">
   <header class="hero">
-    <div class="kicker"><span class="dot"></span> 3 party games · one link</div>
+    <div class="kicker"><span class="dot"></span> Party games · one link</div>
     <h1>The Mikelyaps Party Pack</h1>
-    <p class="lead">Three phone-friendly party games for your next gathering. Pick a game, host a room, and let everyone join by QR code.</p>
+    <p class="lead">Phone-friendly party games for your next gathering. Pick a game, host a room, and let everyone join by QR code.</p>
   </header>
 
   <section class="games" aria-label="Games">
@@ -178,6 +180,20 @@
         <span class="pill hot">Bid · Stack · Sabotage</span>
       </div>
       <span class="cta">Play Hẻm Heights <span class="arrow" aria-hidden="true">→</span></span>
+    </a>
+
+    <a class="game dm" href="./dont-match/">
+      <div class="icon" aria-hidden="true">📝</div>
+      <div class="head">
+        <h2>Don't Match</h2>
+        <p class="tag">Everyone writes a one-word clue for the secret answer. Matching clues cancel out before the guesser sees them.</p>
+      </div>
+      <div class="meta">
+        <span class="pill">3–12 players</span>
+        <span class="pill">Co-op</span>
+        <span class="pill hot">Clue · Dedupe · Guess</span>
+      </div>
+      <span class="cta">Play Don't Match <span class="arrow" aria-hidden="true">→</span></span>
     </a>
   </section>
 
