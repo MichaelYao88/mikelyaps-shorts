@@ -65,6 +65,7 @@
   .game.spy{--accent:var(--gold);--glow:rgba(255,210,63,.36)}
   .game.hem{--accent:#ff7b54;--glow:rgba(255,123,84,.42)}
   .game.dm{--accent:var(--green);--glow:rgba(61,220,151,.42)}
+  .game.ht{--accent:#ff5c77;--glow:rgba(255,92,119,.44)}
   .icon{
     width:64px;height:64px;border-radius:20px;display:grid;place-items:center;font-size:34px;line-height:1;
     background:rgba(255,255,255,.07);border:1px solid var(--line);
@@ -89,6 +90,7 @@
   .game.spy .cta{background:linear-gradient(180deg,#ffe27a,var(--gold));color:#2a1d00}
   .game.hem .cta{background:linear-gradient(180deg,#ffb86b,#ff6b4a);color:#230e04}
   .game.dm .cta{background:linear-gradient(180deg,#8ff5c6,var(--green));color:#042417}
+  .game.ht .cta{background:linear-gradient(180deg,#ff9eab,#ff5c77);color:#2c060e}
   .game:hover .cta{filter:brightness(1.05)}
   .game:active .cta{transform:scale(.98)}
   .cta .arrow{transition:transform .16s ease}
@@ -194,6 +196,20 @@
         <span class="pill hot">Clue · Dedupe · Guess</span>
       </div>
       <span class="cta">Play Don't Match <span class="arrow" aria-hidden="true">→</span></span>
+    </a>
+
+    <a class="game ht" href="./hot-take/">
+      <div class="icon" aria-hidden="true">🔥</div>
+      <div class="head">
+        <h2>Hot Take</h2>
+        <p class="tag">Write a bold take on your secret prompt, reveal everyone's answers anonymously, and vote for the funniest one.</p>
+      </div>
+      <div class="meta">
+        <span class="pill">3–10 players</span>
+        <span class="pill">3–5 rounds</span>
+        <span class="pill hot">Write · Reveal · Vote</span>
+      </div>
+      <span class="cta">Play Hot Take <span class="arrow" aria-hidden="true">→</span></span>
     </a>
   </section>
 
